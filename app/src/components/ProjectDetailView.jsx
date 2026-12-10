@@ -168,67 +168,25 @@ export default function ProjectDetailView({
             <button
               type="button"
               className="prompt-attach-btn"
-              title="Attach files or context"
+              title="Attach files or context (Out of scope for V1)"
               aria-label="Attach context"
+              onClick={() => onToast && onToast('File attach is out of scope for V1')}
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <line x1="12" y1="5" x2="12" y2="19" />
                 <line x1="5" y1="12" x2="19" y2="12" />
               </svg>
             </button>
-
-            {/* Chat / Cowork Mode Toggle Pill */}
-            <div className="chat-cowork-pill">
-              <button
-                type="button"
-                className={`mode-subpill ${activeTab === 'chat' ? 'active' : ''}`}
-                onClick={() => setActiveTab('chat')}
-              >
-                Chat
-              </button>
-              <button
-                type="button"
-                className={`mode-subpill ${activeTab === 'cowork' ? 'active' : ''}`}
-                onClick={() => setActiveTab('cowork')}
-              >
-                Cowork
-              </button>
-            </div>
           </div>
 
           <div className="prompt-bottom-right">
-            {/* Model & Thinking Level Chip */}
-            <div className="model-chip-group" title="NVIDIA Nemotron 3.5">
+            {/* Model & Quality Badge */}
+            <div className="model-chip-group" title="NVIDIA Nemotron 3.5 (Sole V1 Provider)">
               <span className="model-chip-name">Nemotron</span>
-              <span className="model-chip-level">Low</span>
+              <span className="model-chip-level">Precise</span>
             </div>
-
-            {/* Audio & Mic Icons */}
-            <button type="button" className="prompt-icon-btn" title="Voice input" aria-label="Microphone">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                <line x1="12" y1="19" x2="12" y2="23" />
-                <line x1="8" y1="23" x2="16" y2="23" />
-              </svg>
-            </button>
-
-            <button type="button" className="prompt-icon-btn" title="Audio response mode" aria-label="Audio waveform">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M2 10v4" />
-                <path d="M6 6v12" />
-                <path d="M10 3v18" />
-                <path d="M14 8v8" />
-                <path d="M18 5v14" />
-                <path d="M22 10v4" />
-              </svg>
-            </button>
           </div>
         </div>
-      </div>
-
-      <div className="prompt-card-subtext">
-        <span>Messages left: N/A</span>
       </div>
 
       {/* Recents Section matching Image 1 & Image 3 */}
@@ -251,8 +209,8 @@ export default function ProjectDetailView({
                 <div className="recent-chat-title-group">
                   {chat.pinned && (
                     <span className="chat-pinned-dot" title="Pinned chat">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                        <circle cx="12" cy="12" r="6" />
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="12" cy="12" r="5" />
                       </svg>
                     </span>
                   )}

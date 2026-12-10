@@ -5,6 +5,7 @@ export default function TopHeader({
   setCurrentView,
   onToast,
   activeWorkspace,
+  selectedProject,
   onOpenSettings
 }) {
   const handleModelClick = () => {
@@ -53,18 +54,24 @@ export default function TopHeader({
 
         {/* Status indicator / Navigation */}
         <div className="status-indicator-group">
-          {currentView === 'chat' ? (
+          {currentView === 'chat' || currentView === 'welcome' ? (
             <button
               type="button"
               className="header-back-btn"
-              onClick={() => setCurrentView('project-detail')}
-              title="Return to Project details and recents"
+              onClick={() => {
+                if (selectedProject || activeWorkspace) {
+                  setCurrentView('project-detail');
+                } else {
+                  setCurrentView('workspace');
+                }
+              }}
+              title={selectedProject || activeWorkspace ? "Return to Project details and recents" : "Return to Workspaces"}
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <line x1="19" y1="12" x2="5" y2="12" />
                 <polyline points="12 19 5 12 12 5" />
               </svg>
-              <span>Back to Project</span>
+              <span>{selectedProject || activeWorkspace ? "Back to Project" : "Back to Projects"}</span>
             </button>
           ) : activeWorkspace?.state === 'INDEXING' ? (
             <span className="status-text loading-accent">

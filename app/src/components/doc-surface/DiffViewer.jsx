@@ -1,41 +1,28 @@
 import React, { useState, useEffect } from 'react';
 import { applyEdit } from '../../services/toolRuntime';
 
-export const INITIAL_PREVIEW = {
-  id: 'prev-774b-481e-8e5a-293e7f918e9a',
-  filePath: 'engine/agent.py',
-  operation: 'replace',
-  createdAt: '2026-09-09T15:55:00Z',
-  requiresApproval: true,
-  diff: `--- a/engine/agent.py
-+++ b/engine/agent.py
-@@ -10,6 +10,12 @@
- API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
- MODEL_NAME = "nvidia/nemotron-4-340b-instruct"
- 
-+def verify_workspace_containment(target_path: str, root_path: str) -> bool:
-+    \"\"\"Validate path stays strictly inside workspace root (GEMINI.md Rule 3.6).\"\"\"
-+    abs_root = os.path.abspath(root_path)
-+    abs_target = os.path.abspath(os.path.join(abs_root, target_path))
-+    return os.path.commonpath([abs_root, abs_target]) == abs_root
-+
- def parse_proposed_changes(text: str) -> List[Dict[str, str]]:
-     \"\"\"Parse XML-like proposed change blocks from agent text.\"\"\"
-     pattern = re.compile(r'<proposed_change\\s+file=["\\']([^"\\']+)["\\']>(.*?)</proposed_change>', re.DOTALL)`
-};
+export const INITIAL_PREVIEW = null;
 
-export default function DiffViewer({ onToast }) {
+function readStoredPreviews() {
+  try {
+    const q = localStorage.getItem('intellego_pending_previews');
+    if (q) {
+      const parsed = JSON.parse(q);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    const single = localStorage.getItem('intellego_active_preview');
+    if (single) {
+      const parsedSingle = JSON.parse(single);
+      if (parsedSingle && typeof parsedSingle === 'object') return [parsedSingle];
+    }
+  } catch {}
+  return null;
+}
+
+export default function DiffViewer({ onToast, activeWorkspace }) {
   const [pendingQueue, setPendingQueue] = useState(() => {
-    try {
-      const q = localStorage.getItem('intellego_pending_previews');
-      if (q) {
-        const parsed = JSON.parse(q);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-      const single = localStorage.getItem('intellego_active_preview');
-      if (single) return [JSON.parse(single)];
-    } catch {}
-    return [INITIAL_PREVIEW];
+    const stored = readStoredPreviews();
+    return stored || [];
   });
 
   const [activeIndex, setActiveIndex] = useState(0);
@@ -45,23 +32,10 @@ export default function DiffViewer({ onToast }) {
   const activePreview = pendingQueue[activeIndex] || null;
 
   useEffect(() => {
-    try {
-      const q = localStorage.getItem('intellego_pending_previews');
-      if (q) {
-        const parsed = JSON.parse(q);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setPendingQueue(parsed);
-          setActiveIndex(0);
-          return;
-        }
-      }
-      const single = localStorage.getItem('intellego_active_preview');
-      if (single) {
-        setPendingQueue([JSON.parse(single)]);
-        setActiveIndex(0);
-      }
-    } catch {}
-  }, []);
+    const stored = readStoredPreviews();
+    setPendingQueue(stored || []);
+    setActiveIndex(0);
+  }, [activeWorkspace?.rootPath]);
 
   const removeCurrentFromQueue = () => {
     const updated = pendingQueue.filter((_, idx) => idx !== activeIndex);

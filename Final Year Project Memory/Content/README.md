@@ -30,7 +30,7 @@ No tool or agent may write to disk or mutate git state silently. Every change is
 ## 3. How to Help (Developer/Agent Guidelines)
 *   **Step-by-Step Implementation:** Adhere to the dependency-driven roadmap outlined in the documentation.
 *   **Edit Safety:** Ensure all file modification proposals go through the `edit/preview` → `edit/apply` endpoints.
-*   **Code Quality & Verification:** Write unit tests for all new functionalities using `pytest` (backend) and `vitest` (frontend).
+*   **Code Quality & Verification:** Run backend tests (`engine/.venv/Scripts/python.exe engine/test_suite.py -v`), frontend tests (`npm --prefix app test`), production build (`npm --prefix app run build`), and Electron E2E verification (`npm --prefix app run e2e`).
 
 ---
 

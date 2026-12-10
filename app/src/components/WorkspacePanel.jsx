@@ -13,7 +13,8 @@ export default function WorkspacePanel({
   setActiveWorkspace,
   setCurrentView,
   onSelectProject,
-  onToast
+  onToast,
+  onStartNewProject
 }) {
   const [projects, setProjects] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -24,51 +25,9 @@ export default function WorkspacePanel({
   const [errorDetails, setErrorDetails] = useState(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
-  // Load saved projects from localStorage on mount
+  // Load real saved projects from localStorage on mount (no fake mock projects)
   useEffect(() => {
-    let saved = getSavedWorkspaces();
-    // Default seed projects if empty (matches user's screenshot context: Hintify, etc.)
-    if (saved.length === 0) {
-      const defaultProjects = [
-        {
-          id: 'ws-hintify',
-          name: 'Hintify',
-          description: '**Hintify** is a React-based web application designed to facilitate intelligent tutoring through an AI-powered hint system. It’s built for teachers to upload educational documents (PDFs) and for students to interact with those documents using a chatbot-style interface that provides progressive hints and solutions. The application features a modern, responsive UI with theme support (light/dark mode), role-based authentication, and document analysis capabilities.',
-          dateStr: 'Mar 12',
-          chats: [
-            { id: 'chat-1', title: 'Hintify platform development roadmap', dateStr: 'Mar 14', pinned: false },
-            { id: 'chat-2', title: 'Teaching dashboard implementation', dateStr: 'Mar 14', pinned: false },
-            { id: 'chat-3', title: 'Implementing AI now', dateStr: 'Mar 13', pinned: false },
-            { id: 'chat-4', title: 'Fixing PDF upload in frontend', dateStr: 'Mar 13', pinned: false },
-            { id: 'chat-5', title: 'Greeting', dateStr: 'Mar 12', pinned: false },
-            { id: 'chat-6', title: 'Frontend feature fix files', dateStr: 'Mar 12', pinned: false }
-          ]
-        },
-        {
-          id: 'ws-daily-code',
-          name: 'DAILY CODE TRACKER',
-          description: 'Daily algorithmic problem tracker and engineering metrics logger.',
-          dateStr: 'May 25',
-          chats: []
-        },
-        {
-          id: 'ws-ideas',
-          name: 'Ideas',
-          description: 'just dump your ideas here',
-          dateStr: 'Mar 17',
-          chats: []
-        },
-        {
-          id: 'ws-python-app',
-          name: 'Python app for everything',
-          description: 'image to text(OCR), images to pdf, FILE to FILE conversion, url link video donwloader, a comic book downloader (web will have tons of photos, we scrape...',
-          dateStr: 'Mar 11',
-          chats: []
-        }
-      ];
-      defaultProjects.forEach((p) => saveWorkspaceToList(p));
-      saved = defaultProjects;
-    }
+    const saved = getSavedWorkspaces();
     setProjects(saved);
   }, [activeWorkspace]);
 
@@ -79,11 +38,15 @@ export default function WorkspacePanel({
 
     let symbolCount = 0;
     let state = 'READY';
+    let backendId = null;
+    let sessionId = null;
 
     if (rootPath) {
       setStatusMessage(`Indexing ${rootPath}...`);
       const res = await openWorkspace(rootPath);
       if (res.success) {
+        backendId = res.data?.id || null;
+        sessionId = res.data?.sessionId || null;
         symbolCount = res.data?.symbolCount || 0;
       }
     }
@@ -91,12 +54,13 @@ export default function WorkspacePanel({
     setIsBusy(false);
 
     const newProject = {
-      id: `ws-${Date.now()}`,
+      id: backendId || `ws-${Date.now()}`,
       name,
       description: description || (rootPath ? `Repository workspace at ${rootPath}` : 'Project workspace'),
       rootPath: rootPath || undefined,
       state,
       symbolCount,
+      sessionId: sessionId || undefined,
       dateStr: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
       chats: []
     };
@@ -126,6 +90,8 @@ export default function WorkspacePanel({
       if (res.success) {
         targetProject = {
           ...project,
+          ...res.data,
+          id: res.data?.id || project.id,
           state: res.data?.state || 'READY',
           symbolCount: res.data?.symbolCount ?? project.symbolCount
         };
@@ -262,7 +228,7 @@ export default function WorkspacePanel({
           <button
             type="button"
             className="new-project-pill-btn"
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => (onStartNewProject ? onStartNewProject() : setIsCreateModalOpen(true))}
             disabled={isBusy}
           >
             <span>New project</span>
@@ -367,7 +333,7 @@ export default function WorkspacePanel({
           <button
             type="button"
             className="new-project-pill-btn"
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => (onStartNewProject ? onStartNewProject() : setIsCreateModalOpen(true))}
             disabled={isBusy}
           >
             <span>New project</span>
@@ -375,12 +341,14 @@ export default function WorkspacePanel({
         </div>
       )}
 
-      {/* Create Project Modal (Image 2) */}
-      <CreateProjectModal
-        isOpen={isCreateModalOpen}
-        onClose={() => setIsCreateModalOpen(false)}
-        onCreateProject={handleCreateProject}
-      />
+      {/* Render modal only when not managed by parent container */}
+      {!onStartNewProject && (
+        <CreateProjectModal
+          isOpen={isCreateModalOpen}
+          onClose={() => setIsCreateModalOpen(false)}
+          onCreateProject={handleCreateProject}
+        />
+      )}
     </div>
   );
 }

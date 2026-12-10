@@ -5,3 +5,14 @@ release/
 .DS_Store
 Thumbs.db
 graphify-out/
+.env
+.venv/
+engine/.venv/
+__pycache__/
+*.pyc
+.intellego/
+engine/.intellego/
+test-results/
+playwright-report/
+
+

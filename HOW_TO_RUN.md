@@ -1,74 +1,71 @@
 # How to Run Intellego
 
-Intellego consists of two main components that need to be run concurrently in separate terminal windows:
-1. **Engine** (Python/FastAPI Backend)
-2. **App** (Electron/React Frontend)
+Intellego ships as a unified **Electron + React/Vite** desktop application that automatically spawns, health-checks, and tears down its **FastAPI** backend sidecar on loopback (`127.0.0.1`).
 
 ## Prerequisites
-- **Node.js** (v18 or higher recommended)
-- **Python** (v3.9 or higher recommended)
-- **Git** (for repository indexing features)
+- **Node.js** (v18 or higher; verified on v22.22.0)
+- **Python** (v3.11 or higher; verified on Python 3.14.3 with `engine/.venv`)
+- **Git** (for repository indexing and Git commit workflows)
 
 ---
 
-## Step 1: Start the Backend Engine
+## Option 1: One-Command Desktop Launch (Recommended)
 
-The backend must be running before you start the frontend. It binds securely to `127.0.0.1:8000`.
-
-1. Open a new terminal and navigate to the project directory.
-2. Navigate to the `engine` directory:
-   ```bash
+1. **Install backend dependencies** (first time only):
+   ```powershell
    cd engine
-   ```
-3. Create and activate a Python virtual environment (if you haven't already):
-   ```bash
    python -m venv .venv
-   
-   # Activate on Windows:
-   .venv\Scripts\activate
-   
-   # Activate on macOS/Linux:
-   source .venv/bin/activate
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
-4. Install the required dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *(Note: If `requirements.txt` is missing, run `pip install fastapi uvicorn httpx websockets`)*
-5. Configure your environment variables:
-   - Copy `.env.example` to a new file named `.env`
-   - Open `.env` and add your `NEMOTRON_API_KEY`
-6. Start the FastAPI server:
-   ```bash
-   uvicorn main:app --host 127.0.0.1 --port 8000
-   ```
-   *(Leave this terminal window running)*
 
----
+2. **Configure environment** (first time only):
+   - Copy `.env.example` to `.env` in the repository root.
+   - Add your `NEMOTRON_API_KEY` inside `.env` (leave empty or set `INTELLEGO_MOCK_LLM=1` to test offline mock mode).
 
-## Step 2: Start the Frontend App
-
-Once the backend is running, you can launch the desktop application.
-
-1. Open a **second** terminal window and navigate to the project directory.
-2. Navigate to the `app` directory:
-   ```bash
-   cd app
-   ```
-3. Install the Node dependencies:
-   ```bash
+3. **Install frontend dependencies** (first time only):
+   ```powershell
+   cd ..\app
    npm install
    ```
-4. Start the Electron desktop app:
-   ```bash
-   npm run dev
+
+4. **Launch Intellego (Electron + Auto-Spawned FastAPI Sidecar):**
+   ```powershell
+   npm --prefix app run dev
    ```
-   *(Depending on your package.json, this might also be `npm start`)*
+   Electron automatically launches the Vite renderer, spawns `uvicorn main:app --host 127.0.0.1 --port <negotiated_port>` from `engine/.venv`, verifies `GET /health`, passes the loopback port via `preload.cjs` IPC, and terminates the sidecar cleanly on quit.
 
 ---
 
-## Troubleshooting
+## Option 2: Manual Two-Terminal Mode (Browser / Vite Debugging)
 
-- **404 / API Key Errors**: Ensure your `.env` file is properly created in the `engine/` directory and contains a valid NVIDIA Nemotron API key.
-- **Port Conflicts**: Ensure nothing else on your machine is running on port `8000` (Backend) or the Vite development port (usually `5173`).
-- **Connection Refused**: Double-check that your backend is actively running and bound to `127.0.0.1`. The frontend requires the backend to function.
+If you want to run the backend manually on port `8000` while debugging in Vite:
+
+1. **Terminal 1 — FastAPI Sidecar:**
+   ```powershell
+   cd engine
+   .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+   ```
+2. **Terminal 2 — Vite Dev Server:**
+   ```powershell
+   cd app
+   npm run dev:vite
+   ```
+   *(If launching Electron while an external backend is already running on `8000`, set `INTELLEGO_SKIP_SPAWN=1`.)*
+
+---
+
+## Running Automated Verification Suites
+
+```powershell
+# 1. Backend unit & integration tests (27 tests)
+.\engine\.venv\Scripts\python.exe .\engine\test_suite.py -v
+
+# 2. Frontend service unit tests (9 tests)
+npm --prefix app test
+
+# 3. Production Vite bundle build
+npm --prefix app run build
+
+# 4. Full Playwright + Electron End-to-End (E2E) verification
+npm --prefix app run e2e
+```

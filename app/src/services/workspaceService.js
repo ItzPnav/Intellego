@@ -9,7 +9,20 @@
  * - Section 6: Maintains immutable ApiResponse envelope: { success, message, data, error }.
  */
 
-import { ENGINE_BASE_URL, normalizeApiResponseError } from './agentRuntime.js';
+import {
+  getEngineBaseUrl,
+  getWsStreamUrl,
+  getEngineRuntimeInfo,
+  normalizeApiResponseError
+} from './agentRuntime.js';
+
+export { getEngineBaseUrl, getWsStreamUrl, getEngineRuntimeInfo };
+
+let lastOpenedSessionId = null;
+
+export function getActiveEngineSessionId() {
+  return lastOpenedSessionId;
+}
 
 /**
  * Triggers native Electron folder picker to select a directory path.
@@ -48,8 +61,10 @@ export async function openWorkspace(path, onPhaseChange) {
   try {
     if (onPhaseChange) onPhaseChange('OPENING', 'Opening workspace directory and initializing SQLite store...');
 
+    const baseUrl = await getEngineBaseUrl();
+
     // 1. POST /workspace/open
-    const openRes = await fetch(`${ENGINE_BASE_URL}/workspace/open`, {
+    const openRes = await fetch(`${baseUrl}/workspace/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path })
@@ -70,10 +85,14 @@ export async function openWorkspace(path, onPhaseChange) {
       return err;
     }
 
+    if (openData?.data?.sessionId) {
+      lastOpenedSessionId = openData.data.sessionId;
+    }
+
     // 2. Auto-trigger Repository Intelligence Engine indexing (Section 4 contract)
     if (onPhaseChange) onPhaseChange('INDEXING', 'Indexing repository symbols with Tree-sitter...');
 
-    const indexRes = await fetch(`${ENGINE_BASE_URL}/workspace/index`, {
+    const indexRes = await fetch(`${baseUrl}/workspace/index`, {
       method: 'POST'
     });
 
@@ -118,7 +137,8 @@ export async function openWorkspace(path, onPhaseChange) {
  */
 export async function getWorkspaceStatus() {
   try {
-    const res = await fetch(`${ENGINE_BASE_URL}/workspace/status`);
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/workspace/status`);
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.success) {
       return {
@@ -141,7 +161,8 @@ export async function getWorkspaceStatus() {
  */
 export async function closeWorkspace() {
   try {
-    const res = await fetch(`${ENGINE_BASE_URL}/workspace/close`, {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/workspace/close`, {
       method: 'POST'
     });
     const data = await res.json().catch(() => null);
@@ -155,6 +176,7 @@ export async function closeWorkspace() {
         }
       };
     }
+    lastOpenedSessionId = null;
     return data;
   } catch (err) {
     return normalizeApiResponseError(err, 'Failed to close workspace');
@@ -166,7 +188,8 @@ export async function closeWorkspace() {
  */
 export async function getGitStatus() {
   try {
-    const res = await fetch(`${ENGINE_BASE_URL}/git/status`);
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/status`);
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.success) {
       return {
@@ -200,7 +223,8 @@ export async function commitGit(message) {
   }
 
   try {
-    const res = await fetch(`${ENGINE_BASE_URL}/git/commit`, {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/commit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: message.trim() })
@@ -229,7 +253,8 @@ export async function commitGit(message) {
  */
 export async function getEngineConfig() {
   try {
-    const res = await fetch(`${ENGINE_BASE_URL}/config`);
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/config`);
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.success) {
       return {
@@ -248,17 +273,46 @@ export async function getEngineConfig() {
 }
 
 /**
+ * Retrieves persisted session message history from FastAPI sidecar (GET /session/history).
+ */
+export async function getSessionHistory(sessionId) {
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const params = new URLSearchParams();
+    if (sessionId) params.append('sessionId', sessionId);
+    const queryString = params.toString() ? `?${params.toString()}` : '';
+
+    const res = await fetch(`${baseUrl}/session/history${queryString}`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to retrieve session history',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Could not fetch session history'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Session history retrieval failed');
+  }
+}
+
+/**
  * Retrieves persisted symbols for active workspace (GET /workspace/symbols).
  * Supports optional filtering by kind ('class' | 'function' | 'variable' | 'import' | 'export') or query.
  */
 export async function getWorkspaceSymbols({ kind, query } = {}) {
   try {
+    const baseUrl = await getEngineBaseUrl();
     const params = new URLSearchParams();
     if (kind) params.append('kind', kind);
     if (query) params.append('query', query);
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
-    const res = await fetch(`${ENGINE_BASE_URL}/workspace/symbols${queryString}`);
+    const res = await fetch(`${baseUrl}/workspace/symbols${queryString}`);
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.success) {
       return {
@@ -365,8 +419,10 @@ export function addProjectChat(projectId, chat) {
     const pIndex = list.findIndex((p) => p.id === projectId);
     if (pIndex >= 0) {
       const chats = list[pIndex].chats || [];
+      const chatId = chat.id || `chat-${Date.now()}`;
       const newChat = {
-        id: chat.id || `chat-${Date.now()}`,
+        id: chatId,
+        sessionId: chat.sessionId || chatId,
         title: chat.title || 'New Chat',
         dateStr: chat.dateStr || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
         pinned: false,

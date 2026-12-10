@@ -2,86 +2,12 @@ import React, { useState, useRef, useEffect } from 'react';
 import MessageItem from './MessageItem';
 import { streamChatMessage, normalizeApiResponseError } from '../services/agentRuntime';
 
-export const INITIAL_MOCK_MESSAGES = [
-  {
-    id: 'msg-1',
-    role: 'user',
-    content: 'How does the Repository Intelligence Engine extract AST symbols and persist them to the SQLite knowledge graph?'
-  },
-  {
-    id: 'msg-2',
-    role: 'assistant',
-    status: 'done',
-    content: `The **Repository Intelligence Engine (RIE)** utilizes Tree-sitter grammars to parse source files into Abstract Syntax Trees without executing code.
+export const INITIAL_MOCK_MESSAGES = [];
 
-### Parser & Extraction Workflow
-1. **Parser Pipeline**: Tree-sitter generates an AST for each source file in the active Workspace root.
-2. **Symbol Extraction**: Classes, methods, functions, and import dependencies are mapped into nodes and relational edges.
-3. **Incremental SQLite Storage**: Symbols and checksums are persisted into SQLite (\`.intellego/workspace.db\`). When a file changes, only affected subtrees are re-indexed rather than performing a full repository rescan.
-
-Here is an architectural excerpt of how symbol nodes are defined:
-\`\`\`python
-@dataclass(frozen=True)
-class SymbolNode:
-    symbol_id: str
-    file_path: str
-    symbol_type: str  # 'function' | 'class' | 'module'
-    name: str
-    line_start: int
-    line_end: int
-    dependencies: list[str]
-\`\`\`
-The Context Engine queries this graph directly before passing minimal context slices to LangGraph.`
-  },
-  {
-    id: 'msg-3',
-    role: 'user',
-    content: 'What are the rules governing filesystem edits before they are written to disk?'
-  },
-  {
-    id: 'msg-4',
-    role: 'assistant',
-    status: 'done',
-    content: `Under **Section 3.5 of GEMINI.md**, Intellego strictly enforces a **diff-before-apply** security protocol:
-
-* Every mutation must pass through \`POST /edit/preview\` before reaching \`POST /edit/apply\`.
-* The Tool Runtime produces a unified diff and returns an unexpired \`preview_id\`.
-* No tool, agent, or shortcut may write to disk or mutate git state without explicit user review and approval in the desktop UI.
-* All file operations are strictly scoped to the active Workspace root.`
-  },
-  {
-    id: 'msg-5',
-    role: 'user',
-    content: 'Can we add an Ollama or OpenAI fallback provider to the backend engine?'
-  },
-  {
-    id: 'msg-6',
-    role: 'assistant',
-    status: 'done',
-    content: `No. Per **Section 3.3 and Section 6 of GEMINI.md**:
-
-> **Hard Guardrail**: NVIDIA Nemotron (via NVIDIA Build API) is the **sole LLM provider for V1**. Never introduce a second provider integration until multi-provider support is officially scheduled on the roadmap.`
-  },
-  {
-    id: 'msg-7',
-    role: 'user',
-    content: 'How is the communication boundary structured between the Electron renderer and FastAPI?'
-  },
-  {
-    id: 'msg-8',
-    role: 'assistant',
-    status: 'done',
-    content: `The boundary is strictly decoupled across localhost:
-
-1. **Electron Renderer**: Runs React + Vite with no direct Python runtime access.
-2. **FastAPI Sidecar**: Binds exclusively to \`127.0.0.1\` (loopback only, never exposed to external networks).
-3. **Transport Protocol**: Standard JSON API over HTTP for workspace and editing endpoints, and \`WS /chat/stream\` for streaming agent reasoning events.`
-  }
-];
-
-export default function ChatMode({ messages, setMessages, onToast, pendingPrompt, onClearPendingPrompt }) {
+export default function ChatMode({ messages, setMessages, onToast, pendingPrompt, onClearPendingPrompt, sessionId }) {
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [stageLabel, setStageLabel] = useState(null);
   const textareaRef = useRef(null);
   const messagesEndRef = useRef(null);
 
@@ -117,8 +43,10 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
   const executeAgentStream = async (promptText) => {
     if (!promptText || isStreaming) return;
     setIsStreaming(true);
+    setStageLabel(null);
 
     const asstMsgId = `asst-${Date.now()}`;
+    let generatedPreviewsCount = 0;
 
     // Place placeholder assistant message in thinking state
     setMessages((prev) => [
@@ -134,13 +62,22 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
 
     await streamChatMessage({
       message: promptText,
-      sessionId: null, // Let engine associate with active session
+      sessionId: sessionId || null,
       onThinking: () => {
         setMessages((prev) =>
           prev.map((msg) =>
             msg.id === asstMsgId ? { ...msg, status: 'thinking' } : msg
           )
         );
+      },
+      onStage: (frame) => {
+        const label = frame?.detail || frame?.stage;
+        if (label) setStageLabel(String(label));
+      },
+      onPreviews: (previews) => {
+        if (Array.isArray(previews)) {
+          generatedPreviewsCount = previews.length;
+        }
       },
       onToken: (token, fullText) => {
         setMessages((prev) =>
@@ -159,8 +96,15 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
               : msg
           )
         );
+        setStageLabel(null);
         setIsStreaming(false);
-        if (onToast) onToast('Response complete');
+        if (onToast) {
+          onToast(
+            generatedPreviewsCount > 0
+              ? `Response complete · ${generatedPreviewsCount} diff preview(s) ready`
+              : 'Response complete'
+          );
+        }
       },
       onError: (structuredError) => {
         // Enforce Section 4: Only structured ApiResponse error reaches the DOM
@@ -178,6 +122,7 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
               : msg
           )
         );
+        setStageLabel(null);
         setIsStreaming(false);
         if (onToast) onToast(`Agent error: ${structuredError.error?.code || 'Failed'}`);
       }
@@ -285,6 +230,12 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
               <div className="quality-chip" title="Context Profile">
                 <span className="chip-label">Precise (Tree-sitter AST)</span>
               </div>
+
+              {isStreaming && stageLabel && (
+                <div className="quality-chip" aria-live="polite" title="LangGraph Agent Stage">
+                  <span className="chip-label">{stageLabel}</span>
+                </div>
+              )}
 
               {/* Non-functional attach icon button */}
               <button

@@ -8,6 +8,7 @@ export default function ChatArea({
   setMessages,
   onToast,
   activeWorkspace,
+  sessionId,
   pendingPrompt: externalPendingPrompt,
   onClearPendingPrompt: externalOnClearPendingPrompt
 }) {
@@ -147,6 +148,7 @@ export default function ChatArea({
           messages={messages}
           setMessages={setMessages}
           onToast={onToast}
+          sessionId={sessionId}
           pendingPrompt={activePendingPrompt}
           onClearPendingPrompt={handleClearPendingPrompt}
         />

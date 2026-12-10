@@ -2140,6 +2140,20 @@
 }
 
 /* ==========================================================================
+   Modal Animation
+   ========================================================================== */
+@keyframes modal-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+/* ==========================================================================
    Create Project Modal (Image 2)
    ========================================================================== */
 .create-project-modal {
@@ -2200,8 +2214,8 @@
 }
 
 .create-project-input:focus {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+  border-color: var(--color-border-light);
+  box-shadow: 0 0 0 2px var(--color-focus);
 }
 
 .create-project-textarea {
@@ -2221,8 +2235,8 @@
 }
 
 .create-project-textarea:focus {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+  border-color: var(--color-border-light);
+  box-shadow: 0 0 0 2px var(--color-focus);
 }
 
 .folder-select-row {

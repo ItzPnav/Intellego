@@ -9,9 +9,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test test_services.js",
+    "e2e": "node e2e_verify.mjs",
     "dev": "concurrently -k \"npm run dev:vite\" \"wait-on tcp:5173 && electron .\""
   },
   "dependencies": {
+    "d3-force": "^3.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

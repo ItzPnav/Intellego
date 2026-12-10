@@ -1,22 +1,29 @@
 import React, { useState, useEffect } from 'react';
-import { getEngineConfig } from '../services/workspaceService';
+import { getEngineConfig, getEngineRuntimeInfo } from '../services/workspaceService';
+
+const DEFAULT_MODEL_NAME = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
 export default function SettingsModal({ isOpen, onClose }) {
   const [config, setConfig] = useState(null);
+  const [runtimeInfo, setRuntimeInfo] = useState({ host: '127.0.0.1', port: 8000 });
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setIsLoading(true);
-      getEngineConfig().then((res) => {
+      Promise.all([getEngineConfig(), getEngineRuntimeInfo()]).then(([res, rt]) => {
         setIsLoading(false);
+        if (rt) {
+          setRuntimeInfo(rt);
+        }
         if (res.success) {
           setConfig(res.data);
         } else {
           setConfig({
-            modelName: 'nvidia/nemotron-4-340b-instruct',
+            modelName: DEFAULT_MODEL_NAME,
             apiBase: 'https://integrate.api.nvidia.com/v1',
             hasApiKey: false,
+            specVersion: 'spec-v1.0.0',
             offline: true
           });
         }
@@ -25,6 +32,10 @@ export default function SettingsModal({ isOpen, onClose }) {
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const resolvedHost = config?.host || runtimeInfo?.host || '127.0.0.1';
+  const resolvedPort = config?.port || runtimeInfo?.port || 8000;
+  const specVersion = config?.specVersion || 'spec-v1.0.0';
 
   return (
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
@@ -73,7 +84,7 @@ export default function SettingsModal({ isOpen, onClose }) {
             <div className="config-row">
               <span className="config-label">LLM Provider (Fixed V1)</span>
               <span className="config-value highlight">
-                {config?.modelName || 'nvidia/nemotron-4-340b-instruct'} (Sole Provider)
+                {config?.modelName || DEFAULT_MODEL_NAME} (Sole Provider)
               </span>
             </div>
 
@@ -86,7 +97,9 @@ export default function SettingsModal({ isOpen, onClose }) {
 
             <div className="config-row">
               <span className="config-label">Sidecar Network Binding</span>
-              <span className="config-value code-font">127.0.0.1:8000 (Loopback-Only)</span>
+              <span className="config-value code-font">
+                {resolvedHost}:{resolvedPort} (Loopback-Only)
+              </span>
             </div>
 
             <div className="config-row">
@@ -120,7 +133,7 @@ export default function SettingsModal({ isOpen, onClose }) {
         </div>
 
         <div className="modal-footer">
-          <span className="footer-spec-version">Specification: spec-v1.0.0</span>
+          <span className="footer-spec-version">Specification: {specVersion}</span>
           <button type="button" className="action-btn primary" onClick={onClose}>
             Done
           </button>

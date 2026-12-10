@@ -1,26 +1,71 @@
+import asyncio
+import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
-import shutil
+import time
 import unittest
-import json
+from unittest.mock import patch
+
 from starlette.testclient import TestClient
 
 # Add engine directory to sys.path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ENGINE_DIR)
 
-import main
+import agent
+import context_engine
 import database as db
+import main
 import scanner
 import tool_runtime
-import agent
+
+
+class _MockStreamResponse:
+    def __init__(self, status_code: int, lines=None, body: bytes = b"", headers=None):
+        self.status_code = status_code
+        self._lines = lines or []
+        self._body = body
+        self.headers = headers or {}
+
+    async def aread(self) -> bytes:
+        return self._body
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
 
 class IntellegoEngineTestSuite(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = TestClient(main.app)
+        cls._prev_mock_env = os.environ.get("INTELLEGO_MOCK_LLM")
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
+        cls._orig_model_name = agent.MODEL_NAME
+        cls._orig_api_url = agent.API_URL
+        cls._orig_api_key = agent.NEMOTRON_API_KEY
+        cls.client = TestClient(main.app, raise_server_exceptions=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._prev_mock_env is None:
+            os.environ.pop("INTELLEGO_MOCK_LLM", None)
+        else:
+            os.environ["INTELLEGO_MOCK_LLM"] = cls._prev_mock_env
+        agent.MODEL_NAME = cls._orig_model_name
+        agent.API_URL = cls._orig_api_url
+        agent.NEMOTRON_API_KEY = cls._orig_api_key
 
     def setUp(self):
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
         # Create a fresh temporary directory for testing workspace operations
         self.test_dir = tempfile.mkdtemp(prefix="intellego_test_ws_")
         # Create a sample python file and js file
@@ -50,8 +95,12 @@ function renderApp() {
 """)
 
     def tearDown(self):
-        # Close workspace on engine
+        # Close workspace on engine (synchronously stops watcher & clears caches)
         self.client.post("/workspace/close")
+        agent.MODEL_NAME = self._orig_model_name
+        agent.API_URL = self._orig_api_url
+        agent.NEMOTRON_API_KEY = self._orig_api_key
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
         # Clean up temporary directory
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -62,6 +111,7 @@ function renderApp() {
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data.get("success"))
+        self.assertEqual(data.get("specVersion"), "spec-v1.0.0")
         self.assertEqual(data.get("data", {}).get("status"), "ok")
 
     # 2. Workspace Open - Path Validation
@@ -250,7 +300,6 @@ class Calculator:
         self.client.post("/workspace/open", json={"path": self.test_dir})
 
         # Initialize git repo in test dir
-        import subprocess
         subprocess.run(["git", "init"], cwd=self.test_dir, capture_output=True, check=True)
         subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
         subprocess.run(["git", "config", "user.email", "test@intellego.ai"], cwd=self.test_dir, capture_output=True, check=True)
@@ -346,7 +395,6 @@ class Calculator:
 
     # 15. Git commit on clean tree returns NOTHING_TO_COMMIT
     def test_15_git_commit_clean_tree(self):
-        import subprocess
         self.client.post("/workspace/open", json={"path": self.test_dir})
         subprocess.run(["git", "init"], cwd=self.test_dir, capture_output=True, check=True)
         subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
@@ -372,6 +420,1029 @@ class Calculator:
 
         self.client.post("/workspace/close")
         self.assertNotIn(pid, tool_runtime.pending_previews)
+
+    # 17. Absence of demo_cli.py and no silent '.' auto-open
+    def test_17_no_demo_cli_and_no_silent_auto_open(self):
+        self.assertFalse(
+            os.path.exists(os.path.join(ENGINE_DIR, "demo_cli.py")),
+            "demo_cli.py violates GEMINI.md §6 and must remain deleted",
+        )
+        self.client.post("/workspace/close")
+
+        # HTTP endpoints must reject cleanly with NO_ACTIVE_WORKSPACE
+        for method, path, kwargs in [
+            ("post", "/edit/preview", {"json": {"filePath": "x.py", "proposedContent": "1"}}),
+            ("post", "/chat/stream", {"json": {"message": "hello"}}),
+            ("get", "/memory", {}),
+            ("post", "/memory", {"json": {"key": "k", "category": "c", "value": "v"}}),
+            ("post", "/tool/search", {"json": {"query": "hello"}}),
+            ("post", "/session/clear", {"json": {}}),
+            ("post", "/workspace/index", {}),
+            ("get", "/git/status", {}),
+            ("post", "/git/commit", {"json": {"message": "x"}}),
+        ]:
+            resp = getattr(self.client, method)(path, **kwargs)
+            payload = resp.json()
+            self.assertFalse(payload.get("success"), f"Expected failure on {path}")
+            self.assertEqual(payload.get("specVersion"), "spec-v1.0.0")
+            self.assertEqual(payload.get("error", {}).get("code"), "NO_ACTIVE_WORKSPACE")
+
+        # WebSocket /chat/stream must return typed error frame NO_ACTIVE_WORKSPACE
+        with self.client.websocket_connect("/chat/stream") as ws:
+            ws.send_json({"message": "hello without workspace"})
+            frame = ws.receive_json()
+            self.assertEqual(frame.get("type"), "error")
+            self.assertEqual(frame.get("error", {}).get("code"), "NO_ACTIVE_WORKSPACE")
+
+    # 18. Tree-sitter Python/JS/TS/TSX AST extraction & cross-file dependsOn edges
+    def test_18_treesitter_ast_extraction_and_depends_on(self):
+        os.makedirs(os.path.join(self.test_dir, "pkg"), exist_ok=True)
+        with open(os.path.join(self.test_dir, "pkg", "math_utils.py"), "w", encoding="utf-8") as f:
+            f.write("""API_VERSION = 1
+
+async def compute_sum(a: int, b: int) -> int:
+    return a + b
+""")
+        with open(os.path.join(self.test_dir, "pkg", "runner.py"), "w", encoding="utf-8") as f:
+            f.write("""from pkg.math_utils import compute_sum
+
+class Runner:
+    async def run(self):
+        return await compute_sum(2, 3)
+""")
+        with open(os.path.join(self.test_dir, "types.ts"), "w", encoding="utf-8") as f:
+            f.write("""export interface UserProfile {
+    name: string;
+}
+
+export const formatGreeting = (name: string): string => `Hi ${name}`;
+""")
+        with open(os.path.join(self.test_dir, "Widget.tsx"), "w", encoding="utf-8") as f:
+            f.write("""import { formatGreeting } from './types';
+
+export function Widget() {
+    return formatGreeting('Intellego');
+}
+""")
+        # Broken file to verify parser resilience
+        with open(os.path.join(self.test_dir, "broken.py"), "w", encoding="utf-8") as f:
+            f.write("""def valid_before_error():
+    return 1
+
+def broken_syntax(:
+    pass
+""")
+
+        symbols = scanner.scan_workspace(self.test_dir)
+        by_id = {s["id"]: s for s in symbols}
+
+        self.assertIn("pkg/math_utils.py::API_VERSION", by_id)
+        self.assertEqual(by_id["pkg/math_utils.py::API_VERSION"]["kind"], "variable")
+        self.assertIn("pkg/math_utils.py::compute_sum", by_id)
+        self.assertEqual(by_id["pkg/math_utils.py::compute_sum"]["kind"], "function")
+        self.assertIn("pkg/runner.py::Runner", by_id)
+        self.assertIn("pkg/runner.py::run", by_id)
+        self.assertIn("types.ts::UserProfile", by_id)
+        self.assertIn("types.ts::formatGreeting", by_id)
+        self.assertEqual(by_id["types.ts::formatGreeting"]["kind"], "function")
+        self.assertIn("Widget.tsx::Widget", by_id)
+        self.assertIn("broken.py::valid_before_error", by_id)
+
+        # Verify cross-file depends_on / dependsOn edges
+        run_deps = by_id["pkg/runner.py::run"]["dependsOn"]
+        self.assertIn("pkg/math_utils.py::compute_sum", run_deps)
+
+        widget_deps = by_id["Widget.tsx::Widget"]["dependsOn"]
+        self.assertIn("types.ts::formatGreeting", widget_deps)
+
+    # 19. SHA-256 incremental indexing
+    def test_19_sha256_incremental_indexing(self):
+        open_resp = self.client.post("/workspace/open", json={"path": self.test_dir}).json()
+        ws_id = open_resp["data"]["id"]
+        self.client.post("/workspace/index")
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        conn = db.get_connection(db_path)
+        try:
+            hashes_initial = db.get_file_hashes(conn, ws_id)
+            symbols_initial = db.get_symbols(conn, ws_id)
+        finally:
+            conn.close()
+
+        self.assertIn("calc.py", hashes_initial)
+        self.assertIn("index.js", hashes_initial)
+
+        # No changes -> 0 scanned files
+        no_change = scanner.scan_workspace_incremental(
+            self.test_dir, hashes_initial, existing_symbols=symbols_initial
+        )
+        self.assertEqual(no_change["scanned_files"], [])
+        self.assertEqual(no_change["removed_files"], [])
+        self.assertIn("calc.py", no_change["skipped_files"])
+
+        # Modify calc.py, add extra.py, remove index.js
+        with open(os.path.join(self.test_dir, "calc.py"), "w", encoding="utf-8") as f:
+            f.write("""def divide(a: int, b: int) -> float:
+    return a / b
+""")
+        with open(os.path.join(self.test_dir, "extra.py"), "w", encoding="utf-8") as f:
+            f.write("""def extra_fn():
+    return 42
+""")
+        os.remove(os.path.join(self.test_dir, "index.js"))
+
+        delta = scanner.scan_workspace_incremental(
+            self.test_dir, hashes_initial, existing_symbols=symbols_initial
+        )
+        self.assertEqual(sorted(delta["scanned_files"]), ["calc.py", "extra.py"])
+        self.assertEqual(delta["removed_files"], ["index.js"])
+
+        conn = db.get_connection(db_path)
+        try:
+            db.save_symbols_incremental(
+                conn,
+                ws_id,
+                delta["symbols_by_file"],
+                delta["removed_files"],
+                delta["updated_hashes"],
+                root_path=self.test_dir,
+            )
+            # Clean stale removed file hash record if updated_hashes only has active files
+            remaining_hashes = db.get_file_hashes(conn, ws_id)
+            remaining_symbols = db.get_symbols(conn, ws_id)
+        finally:
+            conn.close()
+
+        self.assertNotIn("index.js", remaining_hashes)
+        self.assertIn("extra.py", remaining_hashes)
+        sym_names = [s["name"] for s in remaining_symbols]
+        self.assertIn("divide", sym_names)
+        self.assertIn("extra_fn", sym_names)
+        self.assertNotIn("AppView", sym_names)
+
+    # 20. Watchdog incremental RE-INDEXING & clean stop
+    def test_20_watchdog_reindexing_and_clean_stop(self):
+        # Test WorkspaceWatcher ignore filter & debounce directly
+        events = []
+        watcher = scanner.WorkspaceWatcher(
+            self.test_dir,
+            on_files_changed=lambda paths: events.append(paths),
+            debounce_seconds=0.15,
+        )
+        watcher.start()
+        try:
+            self.assertTrue(watcher.is_running)
+            ignored_dir = os.path.join(self.test_dir, "node_modules")
+            os.makedirs(ignored_dir, exist_ok=True)
+            with open(os.path.join(ignored_dir, "lib.js"), "w", encoding="utf-8") as f:
+                f.write("export const x = 1;")
+            with open(os.path.join(self.test_dir, "watched_mod.py"), "w", encoding="utf-8") as f:
+                f.write("def watched_fn():\n    return 99\n")
+
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not events:
+                time.sleep(0.05)
+
+            flattened = [p for batch in events for p in batch]
+            self.assertIn("watched_mod.py", flattened)
+            self.assertFalse(any("node_modules" in p for p in flattened))
+        finally:
+            watcher.stop(timeout=3.0)
+        self.assertFalse(watcher.is_running)
+
+        # Test main.py wired watcher updates SQLite symbols on file save & stops cleanly on close
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+        self.assertIsNotNone(main._active_watcher)
+        self.assertTrue(main._active_watcher.is_running)
+
+        initial_indexed_at = (
+            self.client.get("/workspace/status").json().get("data", {}).get("lastIndexedAt")
+        )
+
+        with open(os.path.join(self.test_dir, "live_added.py"), "w", encoding="utf-8") as f:
+            f.write("def live_added_symbol():\n    return 'ok'\n")
+
+        # Poll in-memory /workspace/status (no SQLite I/O that could reset Win32 watcher batching)
+        deadline = time.time() + 5.0
+        reindexed = False
+        while time.time() < deadline:
+            st = self.client.get("/workspace/status").json().get("data", {})
+            if st.get("lastIndexedAt") != initial_indexed_at and st.get("state") == "READY":
+                reindexed = True
+                break
+            time.sleep(0.1)
+
+        self.assertTrue(reindexed, "Watcher should trigger incremental re-index and return READY")
+        syms = self.client.get("/workspace/symbols?query=live_added_symbol").json()["data"]["symbols"]
+        found = any(s["name"] == "live_added_symbol" for s in syms)
+        self.assertTrue(found, "Watcher should incrementally index live_added_symbol")
+
+        self.client.post("/workspace/close")
+        self.assertIsNone(main._active_watcher)
+
+    # 21. Context Engine retrieval, 1-hop dependencies, memory, git, LKG fallback & token budget
+    def test_21_context_engine_retrieval_lkg_and_budget(self):
+        with open(os.path.join(self.test_dir, "consumer.py"), "w", encoding="utf-8") as f:
+            f.write("""from calc import multiply
+
+def compute_area(w: int, h: int) -> int:
+    return multiply(w, h)
+""")
+
+        subprocess.run(["git", "init"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@intellego.ai"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add consumer"], cwd=self.test_dir, capture_output=True, check=True)
+
+        open_data = self.client.post("/workspace/open", json={"path": self.test_dir}).json()["data"]
+        ws_id = open_data["id"]
+        self.client.post("/workspace/index")
+        self.client.post("/memory", json={
+            "key": "coding_style",
+            "category": "convention",
+            "value": "Use explicit type hints everywhere"
+        })
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        bundle = context_engine.assemble_context(
+            ws_id,
+            db_path,
+            self.test_dir,
+            "How does compute_area work?",
+            workspace_state="READY",
+            token_budget=2200,
+        )
+        self.assertFalse(bundle["degraded"])
+        self.assertEqual(bundle["source"], "graph")
+        self.assertLessEqual(bundle["estimated_tokens"], 2200)
+        self.assertGreater(bundle["baseline_tokens"], 0)
+        sym_names = [s["name"] for s in bundle["matched_symbols"]]
+        self.assertIn("compute_area", sym_names)
+        self.assertIn("multiply", sym_names)  # 1-hop dependency
+        self.assertTrue(any("Use explicit type hints everywhere" in m["value"] for m in bundle["memory_items"]))
+        self.assertTrue(any("feat: add consumer" in c for c in bundle["git_commits"]))
+
+        # LKG fallback during RE-INDEXING
+        lkg = context_engine.assemble_context(
+            ws_id,
+            db_path,
+            self.test_dir,
+            "Different query during reindex",
+            workspace_state="RE-INDEXING",
+            token_budget=2200,
+        )
+        self.assertTrue(lkg["degraded"])
+        self.assertEqual(lkg["source"], "last_known_good")
+        self.assertIn("compute_area", lkg["context_text"])
+
+        # Tight token budget check
+        tight = context_engine.assemble_context(
+            ws_id,
+            db_path,
+            self.test_dir,
+            "How does compute_area work?",
+            workspace_state="READY",
+            token_budget=60,
+        )
+        self.assertLessEqual(tight["estimated_tokens"], 60)
+
+    # 22. Search workspace & path-escape rejection
+    def test_22_search_workspace_and_path_escape_rejection(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+
+        ok_resp = self.client.post("/tool/search", json={"query": "Calculator", "maxResults": 10}).json()
+        self.assertTrue(ok_resp["success"])
+        self.assertEqual(ok_resp["specVersion"], "spec-v1.0.0")
+        results = ok_resp["data"]["results"]
+        self.assertTrue(any(r["filePath"] == "calc.py" for r in results))
+
+        # Path traversal rejected via API and directly
+        bad_resp = self.client.post("/tool/search", json={"query": "Calculator", "subpath": "../../etc"}).json()
+        self.assertFalse(bad_resp["success"])
+        self.assertEqual(bad_resp["error"]["code"], "SEARCH_REJECTED")
+        self.assertIn("Path traversal", bad_resp["error"]["detail"])
+
+        with self.assertRaises(ValueError):
+            tool_runtime.search_workspace(self.test_dir, "   ")
+        with self.assertRaises(ValueError):
+            tool_runtime.search_workspace(self.test_dir, "calc", subpath="../outside")
+
+        # read_file_slice bounds & containment
+        slice_data = tool_runtime.read_file_slice(self.test_dir, "calc.py", start_line=1, end_line=5)
+        self.assertEqual(slice_data["filePath"], "calc.py")
+        self.assertIn("import os", slice_data["content"])
+        with self.assertRaises(ValueError):
+            tool_runtime.read_file_slice(self.test_dir, "../../secret.txt")
+
+    # 23. LangGraph 3-stage StateGraph execution & typed WS frames -> Diff Preview -> Apply
+    def test_23_langgraph_three_stage_and_typed_ws_frames(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        # Direct stream_agent_run verification
+        async def _collect():
+            events = []
+            async for ev in agent.stream_agent_run(
+                [{"role": "user", "content": "create langgraph_demo.py"}],
+                {"context_text": "Workspace files: calc.py", "matched_symbols": [], "memory_items": [], "git_commits": []},
+                root_path=self.test_dir,
+            ):
+                events.append(ev)
+            return events
+
+        events = asyncio.run(_collect())
+        stages = [e["stage"] for e in events if e.get("type") == "stage"]
+        tokens = [e["token"] for e in events if e.get("type") == "token"]
+        results = [e for e in events if e.get("type") == "result"]
+
+        self.assertEqual(stages, ["planner", "coder", "reviewer"])
+        self.assertGreater(len(tokens), 0)
+        token_text = "".join(tokens)
+        self.assertNotIn("<proposed_change", token_text)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["approved"])
+        self.assertEqual(results[0]["proposed_changes"][0]["filePath"], "langgraph_demo.py")
+
+        # WebSocket typed frames end-to-end
+        frames = []
+        with self.client.websocket_connect("/chat/stream") as ws:
+            ws.send_json({"message": "create ws_generated.py"})
+            while True:
+                try:
+                    frames.append(ws.receive_json())
+                except Exception:
+                    break
+
+        ws_stages = [f["stage"] for f in frames if f.get("type") == "stage"]
+        ws_tokens = [f["token"] for f in frames if f.get("type") == "token"]
+        ws_previews = [f for f in frames if f.get("type") == "previews"]
+
+        self.assertEqual(ws_stages, ["planner", "coder", "reviewer"])
+        self.assertGreater(len(ws_tokens), 0)
+        self.assertNotIn("<proposed_change", "".join(ws_tokens))
+        self.assertNotIn("__INTELLEGO_PREVIEW_JSON__", "".join(ws_tokens))
+        self.assertEqual(len(ws_previews), 1)
+        preview_obj = ws_previews[0]["previews"][0]
+        self.assertEqual(preview_obj["filePath"], "ws_generated.py")
+
+        # File must NOT exist before explicit apply
+        target_disk_path = os.path.join(self.test_dir, "ws_generated.py")
+        self.assertFalse(os.path.exists(target_disk_path))
+
+        apply_res = self.client.post("/edit/apply", json={"previewId": preview_obj["id"]}).json()
+        self.assertTrue(apply_res["success"])
+        self.assertTrue(os.path.exists(target_disk_path))
+
+    # 24. Reviewer containment, secret redaction & revision cap (max 1 revision)
+    def test_24_reviewer_containment_and_revision_cap(self):
+        async def _run_unsafe():
+            return await agent.AGENT_GRAPH.ainvoke({
+                "messages": [{"role": "user", "content": "create ../../outside_escape.py"}],
+                "user_query": "create ../../outside_escape.py",
+                "context_text": "",
+                "context_meta": {},
+                "root_path": self.test_dir,
+                "plan": "",
+                "code_draft": "",
+                "review_verdict": "",
+                "review_feedback": "",
+                "revision_count": 0,
+                "approved": False,
+                "final_response": "",
+                "proposed_changes": [],
+            })
+
+        res = asyncio.run(_run_unsafe())
+        self.assertTrue(res["approved"])
+        self.assertEqual(res["revision_count"], 1)
+        self.assertEqual(res["proposed_changes"], [])
+
+        # Even if Coder stubbornly leaks a key & bad path on revision, Reviewer caps at 1 and sanitizes
+        with patch.object(
+            agent,
+            "coder_node",
+            side_effect=lambda state, config=None: {
+                "code_draft": (
+                    "Key is nvapi-abcdefghijklmnop1234\n"
+                    '<proposed_change file="../../evil.py">bad</proposed_change>'
+                ),
+                "proposed_changes": [{"filePath": "../../evil.py", "content": "bad"}],
+            },
+        ):
+            async def _run_stubborn():
+                g = agent.build_agent_graph()
+                return await g.ainvoke({
+                    "messages": [{"role": "user", "content": "write ../../evil.py"}],
+                    "user_query": "write ../../evil.py",
+                    "context_text": "",
+                    "context_meta": {},
+                    "root_path": self.test_dir,
+                    "plan": "",
+                    "code_draft": "",
+                    "review_verdict": "",
+                    "review_feedback": "",
+                    "revision_count": 0,
+                    "approved": False,
+                    "final_response": "",
+                    "proposed_changes": [],
+                })
+
+            stubborn_res = asyncio.run(_run_stubborn())
+            self.assertTrue(stubborn_res["approved"])
+            self.assertEqual(stubborn_res["revision_count"], 1)
+            self.assertEqual(stubborn_res["proposed_changes"], [])
+            self.assertNotIn("nvapi-abcdefghijklmnop1234", stubborn_res["final_response"])
+            self.assertIn("[REDACTED_API_KEY]", stubborn_res["final_response"])
+
+    # 25. Live Nemotron retry backoff & chat_template_kwargs 400 fallback (mocked HTTP)
+    def test_25_live_nemotron_retry_and_400_fallback(self):
+        os.environ["INTELLEGO_MOCK_LLM"] = "0"
+        agent.NEMOTRON_API_KEY = "nvapi-unit-test-secret-00001111"
+
+        call_payloads = []
+        sleep_delays = []
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def stream(self, method, url, headers=None, json=None):
+                call_payloads.append(dict(json or {}))
+                idx = len(call_payloads)
+                if idx == 1:
+                    # 400 rejecting chat_template_kwargs -> immediate fallback without it
+                    return _MockStreamResponse(
+                        400,
+                        body=b'{"detail":"Unknown field chat_template_kwargs"}',
+                    )
+                if idx == 2:
+                    # 429 rate limit -> exponential backoff retry
+                    return _MockStreamResponse(429, body=b"rate limited")
+                if idx == 3:
+                    # 503 transient server error -> exponential backoff retry
+                    return _MockStreamResponse(503, body=b"upstream busy")
+                return _MockStreamResponse(
+                    200,
+                    lines=[
+                        'data: {"choices":[{"delta":{"content":"APPROVED"}}]}',
+                        "data: [DONE]",
+                    ],
+                )
+
+        async def fake_sleep(delay):
+            sleep_delays.append(delay)
+
+        with patch("agent.httpx.AsyncClient", FakeAsyncClient), patch("agent.asyncio.sleep", fake_sleep):
+            text = asyncio.run(agent._call_nemotron_chat([{"role": "user", "content": "hi"}]))
+
+        self.assertEqual(text, "APPROVED")
+        self.assertIn("chat_template_kwargs", call_payloads[0])
+        self.assertNotIn("chat_template_kwargs", call_payloads[1])
+        self.assertEqual(len(sleep_delays), 2)
+        self.assertEqual(sleep_delays, [agent.RETRY_BACKOFF_BASE, agent.RETRY_BACKOFF_BASE * 2])
+
+        # Verify exhausted retries raise structured NemotronAPIError without leaking key
+        class AlwaysFailClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def stream(self, method, url, headers=None, json=None):
+                return _MockStreamResponse(503, body=b"still down")
+
+        with patch("agent.httpx.AsyncClient", AlwaysFailClient), patch("agent.asyncio.sleep", fake_sleep):
+            with self.assertRaises(agent.NemotronAPIError) as ctx:
+                asyncio.run(agent._call_nemotron_chat([{"role": "user", "content": "hi"}]))
+        self.assertEqual(ctx.exception.code, "NEMOTRON_SERVER_ERROR")
+        self.assertNotIn("nvapi-unit-test-secret", ctx.exception.detail)
+
+    # 26. SQLite PRAGMAs, spec-v1.0.0 versioning, memory CRUD, session clear & safe /config
+    def test_26_sqlite_pragmas_versioning_memory_and_session_clear(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+
+        conn = db.get_connection(db_path)
+        try:
+            jm = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            fk = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+            bt = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+            sv = db.get_schema_version(conn)
+        finally:
+            conn.close()
+
+        self.assertEqual(str(jm).lower(), "wal")
+        self.assertEqual(fk, 1)
+        self.assertEqual(bt, 5000)
+        self.assertEqual(sv, "spec-v1.0.0")
+
+        # Memory POST + GET + update + empty key rejection
+        mem_set = self.client.post("/memory", json={
+            "key": "framework",
+            "category": "stack",
+            "value": "FastAPI + LangGraph"
+        }).json()
+        self.assertTrue(mem_set["success"])
+        self.assertEqual(mem_set["specVersion"], "spec-v1.0.0")
+
+        mem_get = self.client.get("/memory").json()
+        self.assertTrue(mem_get["success"])
+        self.assertEqual(mem_get["data"]["items"][0]["value"], "FastAPI + LangGraph")
+
+        bad_mem = self.client.post("/memory", json={"key": "   ", "category": "stack", "value": "x"}).json()
+        self.assertFalse(bad_mem["success"])
+        self.assertEqual(bad_mem["error"]["code"], "INVALID_MEMORY_KEY")
+
+        # Session chat + clear
+        self.client.post("/chat/stream", json={"message": "hello history"})
+        hist_before = self.client.get("/session/history").json()["data"]["messages"]
+        self.assertGreaterEqual(len(hist_before), 2)
+
+        clr = self.client.post("/session/clear", json={}).json()
+        self.assertTrue(clr["success"])
+        self.assertGreaterEqual(clr["data"]["clearedCount"], 2)
+        hist_after = self.client.get("/session/history").json()["data"]["messages"]
+        self.assertEqual(hist_after, [])
+
+        # Config never leaks NEMOTRON_API_KEY
+        agent.NEMOTRON_API_KEY = "nvapi-secret-do-not-leak-99999"
+        cfg = self.client.get("/config").json()
+        self.assertTrue(cfg["success"])
+        self.assertEqual(cfg["specVersion"], "spec-v1.0.0")
+        self.assertEqual(cfg["data"]["host"], "127.0.0.1")
+        self.assertEqual(cfg["data"]["specVersion"], "spec-v1.0.0")
+        self.assertTrue(cfg["data"]["hasApiKey"])
+        self.assertNotIn("nvapi-secret-do-not-leak", json.dumps(cfg))
+
+    # 27. Loopback-only host guardrail check
+    def test_27_loopback_only_guardrail(self):
+        with open(os.path.join(ENGINE_DIR, "main.py"), "r", encoding="utf-8") as f:
+            main_src = f.read()
+        self.assertIn('host="127.0.0.1"', main_src)
+        self.assertNotIn('host="0.0.0.0"', main_src)
+
+    # 28. GET /git/diff and .intellego/ exclusion
+    def test_28_git_diff_and_intellego_exclusion(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        subprocess.run(["git", "init"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@intellego.ai"], cwd=self.test_dir, capture_output=True, check=True)
+        self.client.post("/git/commit", json={"message": "initial commit"})
+
+        # Modify calc.py and mutate .intellego/workspace.db
+        calc_path = os.path.join(self.test_dir, "calc.py")
+        with open(calc_path, "a", encoding="utf-8") as f:
+            f.write("\n# extra line added\n")
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        with open(db_path, "wb") as f:
+            f.write(b"dummy db binary payload")
+
+        # GET /git/status must NOT contain .intellego
+        st_resp = self.client.get("/git/status")
+        self.assertEqual(st_resp.status_code, 200)
+        st_data = st_resp.json()
+        self.assertTrue(st_data["success"])
+        files_in_status = [c["file"] for c in st_data["data"]["changes"]]
+        for f_name in files_in_status:
+            self.assertFalse(f_name.startswith(".intellego"), f"Found .intellego in status: {f_name}")
+        self.assertIn("calc.py", files_in_status)
+
+        # GET /git/diff must contain calc.py diff and NOT contain .intellego
+        diff_resp = self.client.get("/git/diff")
+        self.assertEqual(diff_resp.status_code, 200)
+        diff_data = diff_resp.json()
+        self.assertTrue(diff_data["success"])
+        self.assertEqual(diff_data["specVersion"], "spec-v1.0.0")
+        self.assertTrue(diff_data["data"]["isGit"])
+        self.assertIn("calc.py", diff_data["data"]["files"])
+        self.assertIn("+# extra line added", diff_data["data"]["diff"])
+        self.assertNotIn("workspace.db", diff_data["data"]["diff"])
+
+        # Commit changes and verify .intellego was not staged
+        commit_resp = self.client.post("/git/commit", json={"message": "update calc.py"})
+        self.assertTrue(commit_resp.json()["success"])
+
+        # Verify git does not have .intellego tracked
+        ls_res = subprocess.run(["git", "ls-files", ".intellego"], cwd=self.test_dir, capture_output=True, text=True)
+        self.assertEqual(ls_res.stdout.strip(), "")
+
+    # 29. Insert preview & apply with line and anchor
+    def test_29_edit_preview_and_apply_insert_operation(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        calc_path = os.path.join(self.test_dir, "calc.py")
+
+        # Test insert at line 5
+        insert_code = "    # inserted at line 5\n"
+        prev_res = self.client.post("/edit/preview", json={
+            "filePath": "calc.py",
+            "proposedContent": insert_code,
+            "operation": "insert",
+            "line": 5
+        }).json()
+        self.assertTrue(prev_res["success"])
+        self.assertEqual(prev_res["data"]["operation"], "insert")
+        diff_text = prev_res["data"]["diff"]
+        self.assertIn("+    # inserted at line 5", diff_text)
+
+        # Apply edit
+        pid = prev_res["data"]["id"]
+        apply_res = self.client.post("/edit/apply", json={"previewId": pid}).json()
+        self.assertTrue(apply_res["success"])
+
+        with open(calc_path, "r", encoding="utf-8") as f:
+            new_lines = f.readlines()
+        self.assertIn("    # inserted at line 5\n", new_lines)
+        self.assertTrue(any("class Calculator" in l for l in new_lines))
+
+        # Test insert after anchor "def multiply"
+        anchor_code = "    # helper hook after multiply\n"
+        anchor_prev = self.client.post("/edit/preview", json={
+            "filePath": "calc.py",
+            "proposedContent": anchor_code,
+            "operation": "insert",
+            "anchor": "def multiply"
+        }).json()
+        self.assertTrue(anchor_prev["success"])
+        anchor_pid = anchor_prev["data"]["id"]
+        apply_anchor = self.client.post("/edit/apply", json={"previewId": anchor_pid}).json()
+        self.assertTrue(apply_anchor["success"])
+
+        with open(calc_path, "r", encoding="utf-8") as f:
+            content_after = f.read()
+        self.assertIn("# helper hook after multiply", content_after)
+        self.assertTrue(content_after.index("def multiply") < content_after.index("# helper hook after multiply"))
+
+    # 30. Operation validation and 422 envelope
+    def test_30_operation_validation_and_422_envelope(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        # Invalid operation
+        resp = self.client.post("/edit/preview", json={
+            "filePath": "calc.py",
+            "proposedContent": "foo",
+            "operation": "unsupported_op"
+        })
+        self.assertEqual(resp.status_code, 422)
+        data = resp.json()
+        self.assertFalse(data["success"])
+        self.assertEqual(data["specVersion"], "spec-v1.0.0")
+        self.assertEqual(data["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("Invalid operation", data["error"]["detail"])
+
+    # 31. Uncaught exception 500 envelope
+    def test_31_unhandled_exception_500_envelope(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        with patch("main.tool_runtime.search_workspace", side_effect=RuntimeError("Simulated server crash")):
+            resp = self.client.post("/tool/search", json={"query": "test"})
+            self.assertEqual(resp.status_code, 500)
+            data = resp.json()
+            self.assertFalse(data["success"])
+            self.assertEqual(data["specVersion"], "spec-v1.0.0")
+            self.assertEqual(data["error"]["code"], "INTERNAL_SERVER_ERROR")
+            self.assertIn("Simulated server crash", data["error"]["detail"])
+
+    # 32. Context meta preservation, WebSocket meta frame & Coder existing file context
+    def test_32_context_meta_and_coder_existing_file_context(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+
+        # Connect WebSocket and verify meta frame with savings_pct, estimated_tokens, baseline_tokens
+        frames = []
+        with self.client.websocket_connect("/chat/stream") as ws:
+            ws.send_json({"message": "update calc.py to add subtract"})
+            while True:
+                try:
+                    frames.append(ws.receive_json())
+                except Exception:
+                    break
+
+        meta_frames = [f for f in frames if f.get("type") == "meta"]
+        self.assertEqual(len(meta_frames), 1)
+        cm = meta_frames[0]["context_meta"]
+        self.assertIn("savings_pct", cm)
+        self.assertIn("estimated_tokens", cm)
+        self.assertIn("baseline_tokens", cm)
+
+        # Verify Coder node read existing calc.py via read_file_slice and preserved Calculator
+        previews = [f for f in frames if f.get("type") == "previews"]
+        self.assertEqual(len(previews), 1)
+        calc_preview = previews[0]["previews"][0]
+        self.assertEqual(calc_preview["filePath"], "calc.py")
+        self.assertIn("class Calculator", calc_preview["proposed_content"])
+        self.assertIn("def subtract", calc_preview["proposed_content"])
+
+    # 33. Open workspace clears pending previews
+    def test_33_open_workspace_clears_previews(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        prev_resp = self.client.post("/edit/preview", json={
+            "filePath": "calc.py",
+            "proposedContent": "# temp preview",
+            "operation": "replace"
+        }).json()
+        pid = prev_resp["data"]["id"]
+        self.assertIn(pid, tool_runtime.pending_previews)
+
+        # Reopen workspace
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.assertNotIn(pid, tool_runtime.pending_previews)
+        self.assertEqual(len(tool_runtime.pending_previews), 0)
+
+    # 34. GET /workspace/graph contract: non-code files, strict import/path-scoped resolution, granularity
+    def test_34_workspace_graph_contract_non_code_and_scoped_edges(self):
+        os.makedirs(os.path.join(self.test_dir, "docs"), exist_ok=True)
+        os.makedirs(os.path.join(self.test_dir, "sub"), exist_ok=True)
+
+        with open(os.path.join(self.test_dir, "README.md"), "w", encoding="utf-8") as f:
+            f.write("# Project\nSee [Spec](docs/SPEC.md) and [Web](https://example.com).\n")
+        with open(os.path.join(self.test_dir, "docs", "SPEC.md"), "w", encoding="utf-8") as f:
+            f.write("# Specification\nStandalone doc target.\n")
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            f.write('{"name": "demo", "main": "index.js"}\n')
+        with open(os.path.join(self.test_dir, "styles.css"), "w", encoding="utf-8") as f:
+            f.write("body { color: black; }\n")
+        with open(os.path.join(self.test_dir, "app.css"), "w", encoding="utf-8") as f:
+            f.write("@import './styles.css';\n")
+        with open(os.path.join(self.test_dir, "empty.py"), "w", encoding="utf-8") as f:
+            f.write("")
+
+        # Two isolated files sharing identical symbol names WITHOUT importing each other
+        with open(os.path.join(self.test_dir, "isolated_a.py"), "w", encoding="utf-8") as f:
+            f.write("SHARED_CONFIG = 1\n\ndef shared_helper():\n    return 10\n")
+        with open(os.path.join(self.test_dir, "isolated_b.py"), "w", encoding="utf-8") as f:
+            f.write("def run_isolated():\n    return shared_helper() + SHARED_CONFIG\n")
+
+        # Same-directory Python import + aliased qualified attribute call
+        with open(os.path.join(self.test_dir, "sub", "db_mod.py"), "w", encoding="utf-8") as f:
+            f.write("def init_store():\n    return True\n")
+        with open(os.path.join(self.test_dir, "sub", "server.py"), "w", encoding="utf-8") as f:
+            f.write("import db_mod as db\n\ndef start():\n    return db.init_store()\n")
+
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        resp = self.client.get("/workspace/graph")
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertTrue(payload["success"])
+        self.assertEqual(payload["specVersion"], "spec-v1.0.0")
+
+        data = payload["data"]
+        self.assertEqual(data["granularity"], "file")
+        nodes_by_id = {n["id"]: n for n in data["nodes"]}
+        edges = data["edges"]
+        edge_pairs = {(e["source"], e["target"]) for e in edges}
+
+        # Non-code and empty files must be present with accurate fileType
+        self.assertIn("file::README.md", nodes_by_id)
+        self.assertEqual(nodes_by_id["file::README.md"]["fileType"], "doc")
+        self.assertIn("file::docs/SPEC.md", nodes_by_id)
+        self.assertIn("file::package.json", nodes_by_id)
+        self.assertEqual(nodes_by_id["file::package.json"]["fileType"], "config")
+        self.assertIn("file::styles.css", nodes_by_id)
+        self.assertEqual(nodes_by_id["file::styles.css"]["fileType"], "style")
+        self.assertIn("file::app.css", nodes_by_id)
+        self.assertIn("file::empty.py", nodes_by_id)
+        self.assertEqual(nodes_by_id["file::empty.py"]["fileType"], "code")
+
+        # Referential integrity & zero self-loops
+        for e in edges:
+            self.assertIn(e["source"], nodes_by_id)
+            self.assertIn(e["target"], nodes_by_id)
+            self.assertNotEqual(e["source"], e["target"])
+
+        # Expected path/import-scoped edges
+        self.assertIn(("file::index.js", "file::calc.py"), edge_pairs)
+        self.assertIn(("file::README.md", "file::docs/SPEC.md"), edge_pairs)
+        self.assertIn(("file::package.json", "file::index.js"), edge_pairs)
+        self.assertIn(("file::app.css", "file::styles.css"), edge_pairs)
+        self.assertIn(("file::sub/server.py", "file::sub/db_mod.py"), edge_pairs)
+
+        # Must NOT create bogus edge via naive global name matching
+        self.assertNotIn(("file::isolated_b.py", "file::isolated_a.py"), edge_pairs)
+        self.assertNotIn(("file::isolated_a.py", "file::isolated_b.py"), edge_pairs)
+
+        # Symbol-level resolved edge from aliased module call
+        sym_edge_pairs = {(e["source"], e["target"]) for e in data["symbolEdges"]}
+        self.assertIn(("sub/server.py::start", "sub/db_mod.py::init_store"), sym_edge_pairs)
+        self.assertNotIn(("isolated_b.py::run_isolated", "isolated_a.py::shared_helper"), sym_edge_pairs)
+
+        # Granularity=symbol and includeNonCode=false
+        sym_graph = self.client.get("/workspace/graph?granularity=symbol").json()
+        self.assertTrue(sym_graph["success"])
+        self.assertEqual(sym_graph["data"]["granularity"], "symbol")
+        sym_nodes_map = {n["id"]: n for n in sym_graph["data"]["nodes"]}
+        self.assertIn("sub/server.py::start", sym_nodes_map)
+        self.assertIn("file::empty.py", sym_nodes_map)
+        self.assertEqual(sym_nodes_map["file::empty.py"]["degree"], 0)
+        self.assertIn("styles.css::file", sym_nodes_map)
+        self.assertGreaterEqual(sym_nodes_map["styles.css::file"]["inDegree"], 1)
+
+        code_only = self.client.get("/workspace/graph?includeNonCode=false").json()
+        code_ids = {n["id"] for n in code_only["data"]["nodes"]}
+        self.assertNotIn("file::README.md", code_ids)
+        self.assertIn("file::calc.py", code_ids)
+
+        # Invalid granularity returns structured error
+        bad = self.client.get("/workspace/graph?granularity=invalid").json()
+        self.assertFalse(bad["success"])
+        self.assertEqual(bad["error"]["code"], "INVALID_GRANULARITY")
+
+        # Closed workspace returns clean empty graph
+        self.client.post("/workspace/close")
+        empty_resp = self.client.get("/workspace/graph").json()
+        self.assertTrue(empty_resp["success"])
+        self.assertEqual(empty_resp["data"]["nodes"], [])
+        self.assertEqual(empty_resp["data"]["edges"], [])
+
+    # 35. Graph (x, y) layout persistence & warm-start across incremental and full re-index
+    def test_35_graph_layout_persistence_and_warm_start(self):
+        open_data = self.client.post("/workspace/open", json={"path": self.test_dir}).json()["data"]
+        ws_id = open_data["id"]
+        self.client.post("/workspace/index")
+
+        # Save persisted coordinates
+        save_resp = self.client.post("/workspace/graph/layout", json={
+            "positions": [
+                {"id": "file::calc.py", "x": 142.5, "y": -88.25},
+                {"id": "file::index.js", "x": -64.0, "y": 91.0},
+                {"id": "calc.py::Calculator", "x": 150.0, "y": -70.0},
+            ]
+        }).json()
+        self.assertTrue(save_resp["success"])
+        self.assertEqual(save_resp["data"]["savedCount"], 3)
+
+        g1 = self.client.get("/workspace/graph").json()["data"]
+        self.assertTrue(g1["stats"]["hasPersistedLayout"])
+        n1 = {n["id"]: n for n in g1["nodes"]}
+        self.assertAlmostEqual(n1["file::calc.py"]["x"], 142.5)
+        self.assertAlmostEqual(n1["file::calc.py"]["y"], -88.25)
+        self.assertAlmostEqual(n1["file::index.js"]["x"], -64.0)
+
+        # Modify calc.py, add new_mod.py, remove index.js -> incremental re-index
+        with open(os.path.join(self.test_dir, "calc.py"), "a", encoding="utf-8") as f:
+            f.write("\ndef square(n: int) -> int:\n    return n * n\n")
+        with open(os.path.join(self.test_dir, "new_mod.py"), "w", encoding="utf-8") as f:
+            f.write("from calc import square\n\ndef area(s: int) -> int:\n    return square(s)\n")
+        os.remove(os.path.join(self.test_dir, "index.js"))
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        conn = db.get_connection(db_path)
+        try:
+            hashes = db.get_file_hashes(conn, ws_id)
+            syms = db.get_symbols(conn, ws_id)
+            delta = scanner.scan_workspace_incremental(self.test_dir, hashes, existing_symbols=syms)
+            db.save_symbols_incremental(
+                conn, ws_id, delta["symbols_by_file"], delta["removed_files"], delta["updated_hashes"], root_path=self.test_dir
+            )
+            saved_after_inc = db.get_graph_layout(conn, ws_id)
+        finally:
+            conn.close()
+
+        # Surviving node keeps coordinates; removed file pruned
+        self.assertIn("file::calc.py", saved_after_inc)
+        self.assertNotIn("file::index.js", saved_after_inc)
+
+        g2 = self.client.get("/workspace/graph").json()["data"]
+        n2 = {n["id"]: n for n in g2["nodes"]}
+        self.assertAlmostEqual(n2["file::calc.py"]["x"], 142.5)
+        self.assertAlmostEqual(n2["file::calc.py"]["y"], -88.25)
+        self.assertIsNone(n2["file::new_mod.py"]["x"])
+        self.assertIsNone(n2["file::new_mod.py"]["y"])
+
+        # Full POST /workspace/index also preserves surviving node coordinates
+        self.client.post("/workspace/index")
+        g3 = self.client.get("/workspace/graph").json()["data"]
+        n3 = {n["id"]: n for n in g3["nodes"]}
+        self.assertAlmostEqual(n3["file::calc.py"]["x"], 142.5)
+        self.assertAlmostEqual(n3["file::calc.py"]["y"], -88.25)
+
+        # Layout save when workspace closed returns NO_ACTIVE_WORKSPACE
+        self.client.post("/workspace/close")
+        closed_save = self.client.post("/workspace/graph/layout", json={"positions": [{"id": "file::calc.py", "x": 1, "y": 2}]}).json()
+        self.assertFalse(closed_save["success"])
+        self.assertEqual(closed_save["error"]["code"], "NO_ACTIVE_WORKSPACE")
+
+    # 36. Graph edge-resolution & layout-safety regressions (pkg submodules, entrypoints, default exports, SQL LIKE, ws mismatch)
+    def test_36_graph_edge_resolution_regressions_and_layout_safety(self):
+        os.makedirs(os.path.join(self.test_dir, "pkg"), exist_ok=True)
+        with open(os.path.join(self.test_dir, "pkg", "__init__.py"), "w", encoding="utf-8") as f:
+            f.write('PKG_VERSION = "1.0"\n')
+        with open(os.path.join(self.test_dir, "pkg", "utils.py"), "w", encoding="utf-8") as f:
+            f.write("def unrelated_first():\n    return 0\n\ndef compute():\n    return 42\n")
+        with open(os.path.join(self.test_dir, "pkg", "runner.py"), "w", encoding="utf-8") as f:
+            f.write("from . import utils\n\ndef run():\n    return utils.compute()\n")
+        with open(os.path.join(self.test_dir, "app_entry.py"), "w", encoding="utf-8") as f:
+            f.write("from pkg import utils\n\ndef entry():\n    return utils.compute()\n")
+        with open(os.path.join(self.test_dir, "dups.py"), "w", encoding="utf-8") as f:
+            f.write("from pkg import utils\nclass A:\n    def run(self): return 1\nclass B:\n    def run(self): return utils.compute()\n")
+        with open(os.path.join(self.test_dir, "polyfill.js"), "w", encoding="utf-8") as f:
+            f.write('console.log("init");\n')
+        with open(os.path.join(self.test_dir, "Comp.jsx"), "w", encoding="utf-8") as f:
+            f.write("function privateHelper() { return 1; }\nexport default function RealComponent() { return privateHelper(); }\n")
+        with open(os.path.join(self.test_dir, "main.jsx"), "w", encoding="utf-8") as f:
+            f.write('import "./polyfill";\nimport AliasedComp from "./Comp";\nAliasedComp();\n')
+        with open(os.path.join(self.test_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write('<script type="module" src="/main.jsx"></script>\n')
+        with open(os.path.join(self.test_dir, "a_b.py"), "w", encoding="utf-8") as f:
+            f.write("def f1():\n    return 1\n")
+        with open(os.path.join(self.test_dir, "axb.py"), "w", encoding="utf-8") as f:
+            f.write("def f2():\n    return 2\n\ndef f3():\n    return 3\n")
+
+        open_data = self.client.post("/workspace/open", json={"path": self.test_dir}).json()["data"]
+        ws_id = open_data["id"]
+        self.client.post("/workspace/index")
+
+        g = self.client.get("/workspace/graph").json()["data"]
+        edge_pairs = {(e["source"], e["target"]) for e in g["edges"]}
+        sym_edges = {(e["source"], e["target"]) for e in g["symbolEdges"]}
+
+        # Python `from pkg import utils` / `from . import utils` resolve to pkg/utils.py::compute, NOT pkg/__init__.py
+        self.assertIn(("file::app_entry.py", "file::pkg/utils.py"), edge_pairs)
+        self.assertNotIn(("file::app_entry.py", "file::pkg/__init__.py"), edge_pairs)
+        self.assertIn(("file::pkg/runner.py", "file::pkg/utils.py"), edge_pairs)
+        self.assertNotIn(("file::pkg/runner.py", "file::pkg/__init__.py"), edge_pairs)
+        self.assertIn(("app_entry.py::entry", "pkg/utils.py::compute"), sym_edges)
+        self.assertNotIn(("app_entry.py::entry", "pkg/utils.py::unrelated_first"), sym_edges)
+        self.assertIn(("pkg/runner.py::run", "pkg/utils.py::compute"), sym_edges)
+
+        # Duplicate method names preserve references for #2
+        self.assertIn(("dups.py::run#2", "pkg/utils.py::compute"), sym_edges)
+
+        # HTML -> import-only entrypoint -> side-effect-only module & aliased default export
+        self.assertIn(("file::index.html", "file::main.jsx"), edge_pairs)
+        self.assertIn(("file::main.jsx", "file::polyfill.js"), edge_pairs)
+        self.assertIn(("file::main.jsx", "file::Comp.jsx"), edge_pairs)
+        self.assertIn(("main.jsx::import::./Comp", "Comp.jsx::RealComponent"), sym_edges)
+
+        # Granularity=symbol: imported zero-symbol file (polyfill.js) must have accurate inDegree/degree and not be counted as an orphan
+        for url in ("/workspace/graph?granularity=symbol", "/workspace/graph?granularity=symbol&includeNonCode=false"):
+            sym_g = self.client.get(url).json()["data"]
+            sym_nodes_by_id = {n["id"]: n for n in sym_g["nodes"]}
+            self.assertIn("file::polyfill.js", sym_nodes_by_id)
+            polyfill_node = sym_nodes_by_id["file::polyfill.js"]
+            self.assertGreaterEqual(polyfill_node["inDegree"], 1)
+            self.assertEqual(polyfill_node["degree"], polyfill_node["inDegree"] + polyfill_node["outDegree"])
+            self.assertGreater(polyfill_node["degree"], 0)
+            orphan_ids = {n["id"] for n in sym_g["nodes"] if n["degree"] == 0}
+            self.assertNotIn("file::polyfill.js", orphan_ids)
+            self.assertEqual(sym_g["stats"]["orphanCount"], len(orphan_ids))
+
+        # Workspace mismatch guard on layout save
+        mismatch = self.client.post("/workspace/graph/layout", json={
+            "workspaceId": "wrong-workspace-id",
+            "positions": [{"id": "file::axb.py", "x": 1, "y": 2}]
+        }).json()
+        self.assertFalse(mismatch["success"])
+        self.assertEqual(mismatch["error"]["code"], "WORKSPACE_MISMATCH")
+
+        # SQLite incremental deletion of a_b.py must NOT wipe axb.py::f2 (LIKE '_' wildcard bug)
+        ok_save = self.client.post("/workspace/graph/layout", json={
+            "workspaceId": ws_id,
+            "positions": [
+                {"id": "file::a_b.py", "x": 1, "y": 2},
+                {"id": "a_b.py::f1", "x": 3, "y": 4},
+                {"id": "file::axb.py", "x": 10, "y": 20},
+                {"id": "axb.py::f2", "x": 30, "y": 40},
+                {"id": "axb.py::f3", "x": 50, "y": 60},
+            ]
+        }).json()
+        self.assertTrue(ok_save["success"])
+
+        os.remove(os.path.join(self.test_dir, "a_b.py"))
+        with open(os.path.join(self.test_dir, "axb.py"), "w", encoding="utf-8") as f:
+            f.write("def f2():\n    return 2\n")
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        conn = db.get_connection(db_path)
+        try:
+            hashes = db.get_file_hashes(conn, ws_id)
+            syms = db.get_symbols(conn, ws_id)
+            delta = scanner.scan_workspace_incremental(self.test_dir, hashes, existing_symbols=syms)
+            db.save_symbols_incremental(
+                conn, ws_id, delta["symbols_by_file"], delta["removed_files"], delta["updated_hashes"], root_path=self.test_dir
+            )
+            saved_after = db.get_graph_layout(conn, ws_id)
+        finally:
+            conn.close()
+
+        self.assertNotIn("file::a_b.py", saved_after)
+        self.assertNotIn("a_b.py::f1", saved_after)
+        self.assertIn("file::axb.py", saved_after)
+        self.assertIn("axb.py::f2", saved_after)
+        self.assertNotIn("axb.py::f3", saved_after)
+
 
 if __name__ == "__main__":
     unittest.main()
