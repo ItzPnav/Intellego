@@ -169,7 +169,7 @@ function storePreviews(previews) {
       localStorage.setItem('intellego_active_preview', JSON.stringify(previews[0]));
       localStorage.setItem('intellego_pending_previews', JSON.stringify(previews));
     }
-  } catch {}
+  } catch { /* ignore storage quota/access errors */ }
 }
 
 function extractAndStorePreviews(text, onPreviews) {
@@ -184,7 +184,7 @@ function extractAndStorePreviews(text, onPreviews) {
       storePreviews(previews);
       onPreviews?.(previews);
     }
-  } catch {}
+  } catch { /* ignore malformed preview JSON trailer */ }
   return text.slice(0, tagIndex).trimEnd();
 }
 
@@ -242,7 +242,7 @@ export async function streamChatMessage({
         if (!connected) {
           try {
             ws?.close();
-          } catch {}
+          } catch { /* ignore close errors on timeout */ }
           reject(new Error('WebSocket connection timed out'));
         }
       }, 2500);
@@ -273,7 +273,7 @@ export async function streamChatMessage({
               if (parsed.type === 'error' || parsed.error) {
                 hasError = true;
                 onError?.(normalizeApiResponseError(parsed, 'Agent Runtime error from WebSocket'));
-                try { ws?.close(); } catch {}
+                try { ws?.close(); } catch { /* ignore close errors on error frame */ }
                 return;
               }
               if (parsed.type === 'stage') {

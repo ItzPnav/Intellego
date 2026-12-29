@@ -297,7 +297,7 @@ export default function App() {
           }
           setMessages(normalizedHistory);
         }
-      } catch {}
+      } catch { /* ignore history load failure */ }
     }
   };
 

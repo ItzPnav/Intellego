@@ -233,3 +233,116 @@ export async function saveWorkspaceGraphLayout(positions, workspaceId = null) {
     return normalizeApiResponseError(err, 'Failed to persist graph layout');
   }
 }
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+
+/**
+ * Parse a unified diff string into file headers and structured @@ hunks.
+ */
+export function parseUnifiedDiffHunks(diffText) {
+  if (!diffText || typeof diffText !== 'string') {
+    return { headers: [], hunks: [] };
+  }
+
+  const normalized = diffText.replace(/\r\n/g, '\n');
+  const rawLines = normalized.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+
+  const headers = [];
+  const hunks = [];
+  let current = null;
+
+  for (const line of rawLines) {
+    const match = HUNK_HEADER_RE.exec(line);
+    if (match) {
+      if (current) hunks.push(current);
+      current = {
+        index: hunks.length,
+        header: line,
+        oldStart: Number.parseInt(match[1], 10),
+        oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
+        newStart: Number.parseInt(match[3], 10),
+        newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
+        context: (match[5] || '').trim(),
+        lines: []
+      };
+    } else if (current) {
+      if (line.startsWith('\\')) continue;
+      current.lines.push(line);
+    } else {
+      headers.push(line);
+    }
+  }
+
+  if (current) hunks.push(current);
+  return { headers, hunks };
+}
+
+/**
+ * Reconstruct target file content from `proposedContent` and unified diff hunks
+ * by reverting any hunk whose index is not in `acceptedIndices`.
+ */
+export function reconstructContentFromHunks(proposedContent, hunks, acceptedIndices) {
+  if (typeof proposedContent !== 'string') {
+    throw new Error('proposedContent string is required to reconstruct partial hunks.');
+  }
+  if (!Array.isArray(hunks) || hunks.length === 0) {
+    return proposedContent;
+  }
+
+  const acceptedSet = acceptedIndices instanceof Set
+    ? acceptedIndices
+    : new Set(acceptedIndices || []);
+
+  const allAccepted = hunks.every((h, idx) => acceptedSet.has(h.index ?? idx));
+  if (allAccepted) {
+    return proposedContent;
+  }
+
+  const eol = proposedContent.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingNewline = proposedContent.endsWith('\n');
+
+  let body = proposedContent.replace(/\r\n/g, '\n');
+  if (hasTrailingNewline) {
+    body = body.slice(0, -1);
+  }
+  const lines = body === '' ? [] : body.split('\n');
+
+  const ordered = hunks
+    .map((h, idx) => ({ hunk: h, idx: h.index ?? idx }))
+    .sort((a, b) => b.hunk.newStart - a.hunk.newStart);
+
+  for (const { hunk, idx } of ordered) {
+    if (acceptedSet.has(idx)) continue;
+
+    const oldLines = [];
+    const newLines = [];
+    for (const raw of hunk.lines || []) {
+      if (raw.startsWith(' ')) {
+        const content = raw.slice(1);
+        oldLines.push(content);
+        newLines.push(content);
+      } else if (raw.startsWith('-')) {
+        oldLines.push(raw.slice(1));
+      } else if (raw.startsWith('+')) {
+        newLines.push(raw.slice(1));
+      }
+    }
+
+    const startIdx = hunk.newCount === 0
+      ? Math.max(0, hunk.newStart)
+      : Math.max(0, hunk.newStart - 1);
+
+    const slice = lines.slice(startIdx, startIdx + newLines.length);
+    if (slice.length !== newLines.length || slice.some((val, i) => val !== newLines[i])) {
+      throw new Error(`Hunk #${idx + 1} does not align with proposed file content.`);
+    }
+
+    lines.splice(startIdx, newLines.length, ...oldLines);
+  }
+
+  if (lines.length === 0) return '';
+  return lines.join(eol) + (hasTrailingNewline ? eol : '');
+}

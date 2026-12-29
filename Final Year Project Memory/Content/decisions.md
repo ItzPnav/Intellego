@@ -83,3 +83,27 @@ This document acts as a persistent record of decisions made during the architect
 *   **Rationale:** Delivers 1:1 Obsidian Graph View physics (phyllotaxis bloom, outer orphan halo, viscous dragging, zoom-LOD collision-free labels) consistently across 60/120/144/240Hz monitors without SVG/DOM overhead at ~1,000+ AST symbols, strictly upholds `GEMINI.md §10.2–10.3` System B isolation with zero hardcoded hex colors, drops to 0% CPU once settled, and prevents re-scrambling user layouts on routine edits.
 *   **Date:** 2026-11-23
 *   **Revisit Date:** V2 (if WebGL/PixiJS instanced rendering becomes necessary for monorepos exceeding ~5,000 visible nodes).
+
+---
+
+## 11. Approval-Gated Git Mutations & Preview-Only Docs Generation
+*   **Decision:** Keep `GET /git/branches`, `GET /git/log`, `GET /git/blame`, and `GET /git/stashes` strictly read-only, require explicit `approved: true` (else HTTP 400 `APPROVAL_REQUIRED`) on `POST /git/branch/create`, `POST /git/checkout`, `POST /git/stash`, and `POST /git/stash/pop` with strict branch/stash validation and list-arg subprocesses (no `shell=True`), and implement `POST /docs/generate` (`README.md` / `ARCHITECTURE.md`) exclusively through `tool_runtime.create_edit_preview(...)` returning a `previewId` rather than writing to disk.
+*   **Rationale:** Upholds `GEMINI.md §3.5` and `§3.6` (no unapproved git mutations or silent disk writes) while completing Phase 10 git workflows and documentation preview generation.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Permanent safety invariant.
+
+---
+
+## 12. Opt-In Auto-Updater & Clean Packaged Engine Resource Filtering
+*   **Decision:** Bundle `engine/` via `electron-builder` `extraResources` with explicit exclusions (`.venv`, `__pycache__`, `.env*`, `.intellego`, `test_*.py`, `test_preview_demo.txt`, `*.pyc`, `*.pyo`, `.pytest_cache`, `.ruff_cache`), add `"release"` to `IGNORED_DIRS` / `_IGNORED_DIRS`, and configure `electron-updater` as strictly opt-in (`autoDownload = false`, `autoInstallOnAppQuit = false`, checked only when `app.isPackaged` and a feed is configured).
+*   **Rationale:** Prevents secrets, caches, and test fixtures from shipping in installers, prevents `app/release/` build artifacts from bloating Repository Intelligence Engine indexing, and avoids unsolicited network calls or silent self-updates on local-first installations.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Re-evaluate auto-update UX when signed release hosting is provisioned.
+
+---
+
+## 13. Blocking Ruff/ESLint CI Gates & Re-Previewed Per-Hunk Diff Acceptance
+*   **Decision:** Enforce zero-error Ruff (`engine/pyproject.toml`, `ruff==0.17.8`) and ESLint 10 (`app/eslint.config.js`, `eslint@^10.17.0`) gates as blocking steps in `.github/workflows/ci.yml` (leaving 23 existing `no-unused-vars` warnings non-blocking), and route partial per-hunk acceptances in `DiffViewer.jsx` through `reconstructContentFromHunks` → `POST /edit/preview` → `POST /edit/apply`.
+*   **Rationale:** Prevents regression of code hygiene without introducing speculative churn across untouched files, and guarantees partial hunk edits still obey the exact `edit/preview` → `edit/apply` approval contract with zero silent writes.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Tighten `no-unused-vars` to error when frontend components are next refactored.

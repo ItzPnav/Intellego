@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      INTELLEGO_MOCK_LLM: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install Python engine dependencies
+        run: python -m pip install -r engine/requirements.txt
+
+      - name: Lint Python engine (Ruff)
+        run: ruff check engine/
+
+      - name: Run Python engine unit tests
+        shell: bash
+        run: |
+          python -m unittest engine/test_suite.py
+          if [ -f engine/test_benchmarks.py ]; then
+            python -m unittest engine/test_benchmarks.py
+          fi
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install app dependencies
+        run: npm --prefix app ci
+
+      - name: Lint app renderer (ESLint)
+        working-directory: app
+        run: npx eslint src
+
+      - name: Run Node unit tests
+        run: npm --prefix app test
+
+      - name: Build Vite renderer
+        run: npm --prefix app run build

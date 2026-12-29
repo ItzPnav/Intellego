@@ -12,5 +12,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const listener = (_event, status) => cb(status);
     ipcRenderer.on('engine:status', listener);
     return () => ipcRenderer.removeListener('engine:status', listener);
+  },
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  getUpdateStatus: () => ipcRenderer.invoke('update:getStatus'),
+  onUpdateStatus: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_event, status) => cb(status);
+    ipcRenderer.on('update:status', listener);
+    return () => ipcRenderer.removeListener('update:status', listener);
   }
 });

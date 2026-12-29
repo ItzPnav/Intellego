@@ -22,7 +22,16 @@ import {
   deleteProjectChat,
   moveChatToProject,
   getSessionHistory,
-  getWorkspaceStatus
+  getWorkspaceStatus,
+  getGitBranches,
+  getGitLog,
+  getGitBlame,
+  createGitBranch,
+  checkoutGitBranch,
+  getGitStashes,
+  stashGitChanges,
+  popGitStash,
+  generateDocsPreview
 } from './src/services/workspaceService.js';
 
 import {
@@ -764,4 +773,135 @@ test('Frame-rate-independent 60Hz physics timestep accumulator stays consistent 
   assert.deepStrictEqual(consumePhysicsTimestep(0, 0), { ticks: 0, accumulator: 0 });
   assert.deepStrictEqual(consumePhysicsTimestep(0, -0.05), { ticks: 0, accumulator: 0 });
   assert.deepStrictEqual(consumePhysicsTimestep(NaN, NaN), { ticks: 0, accumulator: 0 });
+});
+
+test('Read-only git helpers (getGitBranches, getGitLog, getGitBlame) honor loopback URL and validate inputs', async () => {
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+
+  try {
+    globalThis.window = {
+      electronAPI: {
+        getEngineConfig: async () => ({ status: 'ready', host: '127.0.0.1', port: 45201 })
+      }
+    };
+    globalThis.fetch = async (url) => {
+      calls.push(url);
+      if (url.includes('/git/branches')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            message: 'ok',
+            data: { current: 'main', branches: ['main', 'dev'], detached: false, isGit: true }
+          })
+        };
+      }
+      if (url.includes('/git/log')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            message: 'ok',
+            data: { commits: [{ hash: 'a'.repeat(40), shortHash: 'aaaaaaa', author: 'Dev', date: '2026-01-01T00:00:00Z', subject: 'init' }], isGit: true }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          message: 'ok',
+          data: { path: 'src/a.js', lines: [{ line: 1, shortHash: 'aaaaaaa', author: 'Dev', content: 'x=1' }], isGit: true }
+        })
+      };
+    };
+
+    const br = await getGitBranches();
+    assert.strictEqual(br.success, true);
+    assert.strictEqual(br.data.current, 'main');
+    assert.strictEqual(calls[0], 'http://127.0.0.1:45201/git/branches');
+
+    const log = await getGitLog(10);
+    assert.strictEqual(log.success, true);
+    assert.strictEqual(log.data.commits.length, 1);
+    assert.strictEqual(calls[1], 'http://127.0.0.1:45201/git/log?limit=10');
+
+    // Clamps out-of-range limit cleanly
+    await getGitLog(9999);
+    assert.strictEqual(calls[2], 'http://127.0.0.1:45201/git/log?limit=200');
+
+    const blame = await getGitBlame('src/a.js');
+    assert.strictEqual(blame.success, true);
+    assert.strictEqual(blame.data.lines[0].line, 1);
+    assert.strictEqual(calls[3], 'http://127.0.0.1:45201/git/blame?path=src%2Fa.js');
+
+    // Rejects empty path locally before hitting network
+    const badBlame = await getGitBlame('   ');
+    assert.strictEqual(badBlame.success, false);
+    assert.strictEqual(badBlame.error.code, 'MISSING_FILE_PATH');
+    assert.strictEqual(calls.length, 4);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+  }
+});
+
+test('Approval-gated git helpers and generateDocsPreview enforce explicit gates and targets', async () => {
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const requests = [];
+
+  try {
+    globalThis.window = {
+      electronAPI: {
+        getEngineConfig: async () => ({ status: 'ready', host: '127.0.0.1', port: 45202 })
+      }
+    };
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, message: 'ok', data: { ok: true, previewId: 'prev-doc-1' } })
+      };
+    };
+
+    // Unapproved mutations must reject client-side without touching network
+    assert.strictEqual((await createGitBranch('feat/x', false)).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await checkoutGitBranch('main', false)).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await stashGitChanges('wip', false)).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await popGitStash('stash@{0}', false)).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await generateDocsPreview('../evil.md')).error.code, 'INVALID_DOC_TARGET');
+    assert.strictEqual(requests.length, 0);
+
+    // Approved calls hit exact loopback endpoints
+    assert.strictEqual((await createGitBranch('feat/x', true)).success, true);
+    assert.strictEqual((await checkoutGitBranch('feat/x', true)).success, true);
+    assert.strictEqual((await getGitStashes()).success, true);
+    assert.strictEqual((await stashGitChanges('wip', true)).success, true);
+    assert.strictEqual((await popGitStash('stash@{0}', true)).success, true);
+    const docRes = await generateDocsPreview('ARCHITECTURE.md');
+    assert.strictEqual(docRes.success, true);
+    assert.strictEqual(requests.length, 6);
+    assert.strictEqual(requests[0].url, 'http://127.0.0.1:45202/git/branch/create');
+    assert.strictEqual(JSON.parse(requests[0].init.body).approved, true);
+    assert.strictEqual(requests[1].url, 'http://127.0.0.1:45202/git/checkout');
+    assert.strictEqual(requests[2].url, 'http://127.0.0.1:45202/git/stashes');
+    assert.strictEqual(requests[3].url, 'http://127.0.0.1:45202/git/stash');
+    assert.strictEqual(requests[4].url, 'http://127.0.0.1:45202/git/stash/pop');
+    assert.strictEqual(requests[5].url, 'http://127.0.0.1:45202/docs/generate');
+    assert.strictEqual(JSON.parse(requests[5].init.body).target, 'ARCHITECTURE.md');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+  }
 });

@@ -62,10 +62,10 @@ Retrieves matched symbols, 1-hop dependency neighbors, persisted `project_memory
 A real LangGraph `StateGraph` (`Planner → Coder → Reviewer`) calls NVIDIA Nemotron with exponential backoff and a bounded revision loop before emitting reviewer-approved responses and `<proposed_change>` blocks.
 
 ### <img src="https://raw.githubusercontent.com/tabler/tabler-icons/main/icons/outline/diff.svg" width="18" height="18" align="center"/> Diff-Before-Apply Editing
-Every proposed edit generates a 1-hour-TTL unified diff preview (`POST /edit/preview`) rendered in the isolated System B `DiffViewer`. No file writes to disk without an explicit `POST /edit/apply` approval.
+Every proposed edit generates a 1-hour-TTL unified diff preview (`POST /edit/preview`) rendered in the isolated System B `DiffViewer` with per-hunk `INCLUDED`/`REJECTED` toggles. Partial selections reconstruct target content and re-preview through `POST /edit/preview` before explicit `POST /edit/apply` approval — never writing directly to disk.
 
 ### <img src="https://raw.githubusercontent.com/tabler/tabler-icons/main/icons/outline/device-desktop.svg" width="18" height="18" align="center"/> Native Desktop Shell
-Electron main spawns and health-checks the Python sidecar on `127.0.0.1`, passes the negotiated port to React via `contextBridge` IPC, surfaces startup failures with recovery retry, and terminates the process tree on quit.
+Electron main spawns and health-checks the Python sidecar on `127.0.0.1`, passes the negotiated port to React via `contextBridge` IPC, surfaces startup failures with recovery retry, terminates the process tree on quit, and packages via `electron-builder` with opt-in `electron-updater` support.
 
 ---
 
@@ -73,13 +73,14 @@ Electron main spawns and health-checks the Python sidecar on `127.0.0.1`, passes
 
 | Layer | Technology |
 |-------|------------|
-| Desktop Shell | Electron 33 (`main.cjs` sidecar supervisor + `preload.cjs` IPC) |
-| Renderer UI | React 18 + Vite 5 (System A App Shell + System B `.doc-surface`) |
+| Desktop Shell | Electron 33 (`main.cjs` sidecar supervisor, `preload.cjs` IPC, `electron-builder` 26, `electron-updater` 6) |
+| Renderer UI | React 18 + Vite 5 + `d3-force` (System A App Shell + System B `.doc-surface`) |
 | Backend Engine | Python 3.14 + FastAPI + Uvicorn (`127.0.0.1` loopback-only) |
 | Code Parsing | Tree-sitter 0.26 (`python`, `javascript`, `typescript`, `tsx`) + `watchdog` |
 | Agent Orchestration | LangGraph `StateGraph` (`Planner → Coder → Reviewer`) |
-| Persistence | SQLite (`WAL` mode, `spec-v1.0.0` schema, `file_hashes`, `project_memory`) |
+| Persistence | SQLite (`WAL` mode, `spec-v1.0.0` schema, `file_hashes`, `graph_layout`, `project_memory`) |
 | LLM Provider | NVIDIA Nemotron (`nvidia/nemotron-3.5-lightning-30b-a3b`, Build API) |
+| CI & Quality | GitHub Actions (`ubuntu-latest`, `windows-latest`), Ruff 0.17, ESLint 10, Playwright 1.66 |
 
 ---
 
@@ -119,23 +120,33 @@ cp .env.example .env
 npm --prefix app run dev
 ```
 
-6. **Run the full verification suites (backend, frontend, production build, and Electron E2E):**
+6. **Run the full verification suites (backend, benchmarks, lint, frontend, build, and Electron E2E):**
 
 ```bash
-engine/.venv/Scripts/python engine/test_suite.py -v
+engine/.venv/Scripts/python -m unittest engine/test_suite.py engine/test_benchmarks.py
+engine/.venv/Scripts/ruff check engine/
+cd app && node node_modules/eslint/bin/eslint.js src --quiet && cd ..
 npm --prefix app test
 npm --prefix app run build
 npm --prefix app run e2e
+```
+
+7. **Build packaged desktop artifacts (Windows unpacked / NSIS installer):**
+
+```bash
+npm --prefix app run pack
+npm --prefix app run dist:win
 ```
 
 ---
 
 # <img src="https://raw.githubusercontent.com/tabler/tabler-icons/main/icons/outline/shield-check.svg" width="22" height="22" align="center"/> **Production Tips**
 
-* Keep `NEMOTRON_API_KEY` inside `.env` only — `.gitignore` excludes `.env`, `.venv/`, `.intellego/`, and `__pycache__/`.
+* Keep `NEMOTRON_API_KEY` inside `.env` only — `.gitignore` excludes `.env`, `.venv/`, `.intellego/`, `__pycache__/`, `.codegraph/`, `app/dist/`, and `app/release/`.
 * Keep the FastAPI sidecar bound strictly to `127.0.0.1`; Electron negotiates free loopback ports automatically and cleans up child trees on quit.
 * Keep SQLite `WAL` mode and `busy_timeout=5000` active so debounced `watchdog` incremental updates and read queries never collide.
 * Run `npm --prefix app run build` before launching packaged/production Electron (`NODE_ENV=production`) or running `npm --prefix app run e2e`.
+* `app/electron-builder.yml` excludes `.venv`, `__pycache__`, `.env*`, `.intellego`, `test_*.py`, `test_preview_demo.txt`, `*.pyc`, `*.pyo`, `.pytest_cache`, and `.ruff_cache` from `resources/engine/`, and `electron-updater` stays opt-in (`autoDownload = false`, feed required).
 
 ---
 
@@ -144,35 +155,46 @@ npm --prefix app run e2e
 ### Workspace
 
 ```
-GET  /health              — Engine health probe and active spec version
-POST /workspace/open      — Open or create a Workspace and start incremental watcher
-POST /workspace/close     — Close Workspace, stop watcher, and clear pending previews
-GET  /workspace/status    — Current Workspace state (UNOPENED/OPENING/INDEXING/READY/RE-INDEXING/ERROR/CLOSED)
-POST /workspace/index     — Run incremental Tree-sitter index (or force full rescan)
-GET  /workspace/symbols   — Query persisted SQLite SymbolNodes by kind or text
+GET  /health                — Engine health probe and active spec version
+POST /workspace/open        — Open or create a Workspace and start incremental watcher
+POST /workspace/close       — Close Workspace, stop watcher, and clear pending previews
+GET  /workspace/status      — Current Workspace state (UNOPENED/OPENING/INDEXING/READY/RE-INDEXING/ERROR/CLOSED)
+POST /workspace/index       — Run incremental Tree-sitter index (or force full rescan)
+GET  /workspace/symbols     — Query persisted SQLite SymbolNodes by kind or text
+GET  /workspace/graph       — Retrieve file or symbol dependency graph JSON
+POST /workspace/graph/layout — Persist warm-start node coordinates in SQLite
 ```
 
 ### Chat & Sessions
 
 ```
-WS   /chat/stream         — Bidirectional streamed LangGraph chat (stage, token, previews, error frames)
-POST /chat/stream         — HTTP chunked streaming fallback
-GET  /session/history     — Retrieve persisted message history for a Session
-POST /session/clear       — Clear messages for the active or specified Session
-GET  /memory              — List persisted Project Memory entries for the active Workspace
-POST /memory              — Upsert a Project Memory convention or decision
-GET  /config              — Read effective engine configuration (masked API key state)
-POST /config              — Update runtime model/API configuration
+WS   /chat/stream           — Bidirectional streamed LangGraph chat (stage, token, previews, error frames)
+POST /chat/stream           — HTTP chunked streaming fallback
+GET  /session/history       — Retrieve persisted message history for a Session
+POST /session/clear         — Clear messages for the active or specified Session
+GET  /memory                — List persisted Project Memory entries for the active Workspace
+POST /memory                — Upsert a Project Memory convention or decision
+GET  /config                — Read effective engine configuration (masked API key state)
+POST /config                — Update runtime model/API configuration
 ```
 
 ### Editing & Git
 
 ```
-POST /edit/preview        — Generate a 1-hour-TTL unified diff preview without writing to disk
-POST /edit/apply          — Apply a previously previewed edit by valid previewId
-POST /tool/search         — Workspace-scoped read-only code search
-GET  /git/status          — Current git working-tree status for the Workspace
-POST /git/commit          — Stage and commit approved changes
+POST /edit/preview          — Generate a 1-hour-TTL unified diff preview without writing to disk
+POST /edit/apply            — Apply a previously previewed edit by valid previewId
+POST /tool/search           — Workspace-scoped read-only code search
+POST /docs/generate         — Preview-only README.md or ARCHITECTURE.md generator (returns previewId)
+GET  /git/status            — Current git working-tree status for the Workspace
+GET  /git/branches          — Read-only current and local git branches
+GET  /git/log               — Read-only recent git commits (limit clamped 1..200)
+GET  /git/blame             — Read-only workspace-jailed line-level git blame
+GET  /git/stashes           — Read-only git stash list
+POST /git/commit            — Stage and commit approved changes
+POST /git/branch/create     — Approval-gated branch creation (requires approved: true)
+POST /git/checkout          — Approval-gated local branch checkout (requires approved: true)
+POST /git/stash             — Approval-gated git stash push (requires approved: true)
+POST /git/stash/pop         — Approval-gated git stash pop (requires approved: true)
 ```
 
 ---
@@ -200,8 +222,8 @@ POST /git/commit          — Stage and commit approved changes
 
 * API keys live in `.env` only, are ignored by Git, and are never hardcoded, logged, or exposed via `/config` or the Settings modal.
 * The FastAPI sidecar is bound exclusively to `127.0.0.1` — no external host or network peer can connect to it.
-* Every filesystem write requires a prior `POST /edit/preview` and explicit user approval via `POST /edit/apply`; expired or unknown preview IDs are rejected.
-* Tool calls validate `realpath` and `commonpath` against the active Workspace root, rejecting path traversal or root-escape attempts outright.
+* Every filesystem write and generated doc (`POST /docs/generate`) requires a prior `POST /edit/preview` and explicit user approval via `POST /edit/apply`; mutating git endpoints require `approved: true`.
+* Tool calls validate `realpath` and `commonpath` against the active Workspace root and execute git via list args with no `shell=True`, rejecting traversal attempts outright.
 
 ---
 
@@ -210,14 +232,15 @@ POST /git/commit          — Stage and commit approved changes
 ```
 intellego/
 │
-├── app/                   # Electron main/preload + React/Vite renderer + e2e_verify.mjs
-├── engine/                # FastAPI sidecar: database, Tree-sitter RIE, Context Engine, LangGraph, Tool Runtime
-├── docs/                  # PROJECT.md, FEATURES.md, SPEC.md, IMPLEMENTATION.md, PRD.md, LLM_COUNCIL_VERDICT.md, V1_EDIT_AND_DIFF_LEDGER.md
-├── Final Year Project Memory/  # Obsidian project memory vault (Content/)
-├── .env.example           # Non-secret environment variable template
-├── FUTURE_FEATURES.md     # Append-only V2/V3 roadmap
-├── PROGRESS.md            # Append-only V1 completion checklist
-├── HOW_TO_RUN.md          # Quickstart and verification commands
+├── .github/workflows/ci.yml    # Blocking Ruff, ESLint, unittest, Node test, and Vite build CI
+├── app/                        # Electron main/preload + electron-builder.yml + eslint.config.js + React/Vite renderer + e2e_verify.mjs
+├── engine/                     # FastAPI sidecar: database, Tree-sitter RIE, Context Engine, LangGraph, Tool Runtime, pyproject.toml, benchmarks
+├── docs/                       # PROJECT.md, FEATURES.md, SPEC.md, IMPLEMENTATION.md, PRD.md, BENCHMARKS.md, LLM_COUNCIL_VERDICT.md, V1_EDIT_AND_DIFF_LEDGER.md
+├── Final Year Project Memory/  # Obsidian project memory vault (Content/, Intellego/)
+├── .env.example                # Non-secret environment variable template
+├── FUTURE_FEATURES.md          # Append-only V2/V3 roadmap
+├── PROGRESS.md                 # Append-only V1 completion checklist
+├── HOW_TO_RUN.md               # Quickstart, verification, and packaging commands
 └── README.md
 ```
 

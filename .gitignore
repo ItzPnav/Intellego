@@ -14,5 +14,13 @@ __pycache__/
 engine/.intellego/
 test-results/
 playwright-report/
+.codegraph/
+app/release/
+app/dist/
+*.7z
 
 
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json

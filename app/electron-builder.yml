@@ -1,0 +1,65 @@
+appId: com.intellego.desktop
+productName: Intellego
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!**/.env"
+  - "!**/.env.*"
+extraResources:
+  - from: ../engine
+    to: engine
+    filter:
+      - "**/*"
+      - "!.venv"
+      - "!.venv/**"
+      - "!**/.venv"
+      - "!**/.venv/**"
+      - "!__pycache__"
+      - "!__pycache__/**"
+      - "!**/__pycache__"
+      - "!**/__pycache__/**"
+      - "!.env"
+      - "!**/.env"
+      - "!.env.*"
+      - "!**/.env.*"
+      - "!.intellego"
+      - "!.intellego/**"
+      - "!**/.intellego"
+      - "!**/.intellego/**"
+      - "!test_*.py"
+      - "!**/test_*.py"
+      - "!test_preview_demo.txt"
+      - "!**/test_preview_demo.txt"
+      - "!*.pyc"
+      - "!**/*.pyc"
+      - "!*.pyo"
+      - "!**/*.pyo"
+      - "!.pytest_cache"
+      - "!.pytest_cache/**"
+      - "!**/.pytest_cache"
+      - "!**/.pytest_cache/**"
+      - "!.ruff_cache"
+      - "!.ruff_cache/**"
+      - "!**/.ruff_cache"
+      - "!**/.ruff_cache/**"
+win:
+  target:
+    - nsis
+  artifactName: "${productName}-${version}-win-${arch}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dmg
+  category: public.app-category.developer-tools
+  artifactName: "${productName}-${version}-mac-${arch}.${ext}"
+linux:
+  target:
+    - AppImage
+  category: Development
+  artifactName: "${productName}-${version}-linux-${arch}.${ext}"

@@ -208,6 +208,317 @@ export async function getGitStatus() {
 }
 
 /**
+ * Retrieves current branch and local branches (read-only, GET /git/branches).
+ */
+export async function getGitBranches() {
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/branches`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to retrieve git branches',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git branch query failed'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to retrieve git branches');
+  }
+}
+
+/**
+ * Retrieves recent commit history (read-only, GET /git/log).
+ */
+export async function getGitLog(limit = 20) {
+  const safeLimit = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(Math.trunc(Number(limit)), 200)) : 20;
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const params = new URLSearchParams({ limit: String(safeLimit) });
+    const res = await fetch(`${baseUrl}/git/log?${params.toString()}`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to retrieve git log',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git log query failed'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to retrieve git log');
+  }
+}
+
+/**
+ * Retrieves line-level git blame for an in-workspace file (read-only, GET /git/blame).
+ */
+export async function getGitBlame(filePath) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) {
+    return {
+      success: false,
+      message: 'File path is required',
+      error: {
+        code: 'MISSING_FILE_PATH',
+        detail: 'A valid in-workspace file path is required for git blame.'
+      }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const params = new URLSearchParams({ path: filePath.trim() });
+    const res = await fetch(`${baseUrl}/git/blame?${params.toString()}`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to retrieve git blame',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git blame query failed'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to retrieve git blame');
+  }
+}
+
+/**
+ * Creates a new local git branch (approval-gated, POST /git/branch/create).
+ */
+export async function createGitBranch(name, approved = false) {
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return {
+      success: false,
+      message: 'Branch name cannot be empty',
+      error: { code: 'INVALID_BRANCH_NAME', detail: 'A valid branch name is required.' }
+    };
+  }
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to create a git branch',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after user confirmation.' }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/branch/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name.trim(), approved: true })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to create branch',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Branch creation failed.'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to create git branch');
+  }
+}
+
+/**
+ * Checks out an existing local git branch (approval-gated, POST /git/checkout).
+ */
+export async function checkoutGitBranch(branch, approved = false) {
+  if (!branch || typeof branch !== 'string' || !branch.trim()) {
+    return {
+      success: false,
+      message: 'Branch name cannot be empty',
+      error: { code: 'INVALID_BRANCH_NAME', detail: 'A valid local branch name is required.' }
+    };
+  }
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to checkout a git branch',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after user confirmation.' }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch: branch.trim(), approved: true })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to checkout branch',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Branch checkout failed.'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to checkout git branch');
+  }
+}
+
+/**
+ * Lists saved git stashes (read-only, GET /git/stashes).
+ */
+export async function getGitStashes() {
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/git/stashes`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to retrieve git stashes',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git stash list query failed'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to retrieve git stashes');
+  }
+}
+
+/**
+ * Stashes working tree changes (approval-gated, POST /git/stash).
+ */
+export async function stashGitChanges(message = '', approved = false) {
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to stash changes',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after user confirmation.' }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const body = message && message.trim()
+      ? { message: message.trim(), approved: true }
+      : { approved: true };
+    const res = await fetch(`${baseUrl}/git/stash`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to stash changes',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git stash push failed.'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to stash changes');
+  }
+}
+
+/**
+ * Pops a git stash entry (approval-gated, POST /git/stash/pop).
+ */
+export async function popGitStash(ref = '', approved = false) {
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to pop a stash',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after user confirmation.' }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const body = ref && ref.trim()
+      ? { ref: ref.trim(), approved: true }
+      : { approved: true };
+    const res = await fetch(`${baseUrl}/git/stash/pop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to pop stash',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Git stash pop failed.'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to pop git stash');
+  }
+}
+
+/**
+ * Generates an edit preview for README.md or ARCHITECTURE.md (never writes directly to disk, POST /docs/generate).
+ */
+export async function generateDocsPreview(target = 'README.md') {
+  const cleanTarget = String(target || '').trim();
+  if (cleanTarget !== 'README.md' && cleanTarget !== 'ARCHITECTURE.md') {
+    return {
+      success: false,
+      message: 'Invalid documentation target',
+      error: { code: 'INVALID_DOC_TARGET', detail: "target must be 'README.md' or 'ARCHITECTURE.md'." }
+    };
+  }
+
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const res = await fetch(`${baseUrl}/docs/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: cleanTarget })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Failed to generate documentation preview',
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || 'Documentation preview generation failed.'
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, 'Failed to generate documentation preview');
+  }
+}
+
+/**
  * Commits approved changes (POST /git/commit).
  *
  * Gating rule: The user's explicit click on "Commit" acts as the approval gate.
@@ -502,7 +813,7 @@ export async function generateChatTitle(firstPrompt) {
   const stopWords = new Set(['how', 'can', 'you', 'i', 'the', 'a', 'an', 'to', 'in', 'for', 'of', 'and', 'is', 'it', 'on', 'please', 'help', 'me']);
   const words = clean.split(/\s+/).filter((w) => w.length > 0 && !stopWords.has(w.toLowerCase()));
   
-  let title = '';
+  let title;
   if (words.length >= 3) {
     title = words.slice(0, 4).map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
   } else {

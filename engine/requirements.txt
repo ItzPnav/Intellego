@@ -11,3 +11,4 @@ tree-sitter-typescript==0.23.2
 langgraph==1.2.22
 watchdog==7.1.0
 pytest>=9.0.0
+ruff==0.17.8

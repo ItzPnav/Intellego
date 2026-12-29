@@ -356,7 +356,7 @@ class Calculator:
 
     # 13. Preview expiration enforcement
     def test_13_preview_expiration(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
         self.client.post("/workspace/open", json={"path": self.test_dir})
         prev_resp = self.client.post("/edit/preview", json={
             "filePath": "calc.py",
@@ -1066,7 +1066,7 @@ def compute_area(w: int, h: int) -> int:
         with open(calc_path, "r", encoding="utf-8") as f:
             new_lines = f.readlines()
         self.assertIn("    # inserted at line 5\n", new_lines)
-        self.assertTrue(any("class Calculator" in l for l in new_lines))
+        self.assertTrue(any("class Calculator" in line for line in new_lines))
 
         # Test insert after anchor "def multiply"
         anchor_code = "    # helper hook after multiply\n"
@@ -1442,6 +1442,207 @@ def compute_area(w: int, h: int) -> int:
         self.assertIn("file::axb.py", saved_after)
         self.assertIn("axb.py::f2", saved_after)
         self.assertNotIn("axb.py::f3", saved_after)
+
+    # 37. Phase 10 read-only git introspection: /git/branches, /git/log, /git/blame + workspace jail
+    def test_37_git_readonly_branches_log_blame(self):
+        # Closed workspace must return NO_ACTIVE_WORKSPACE on all three endpoints
+        self.client.post("/workspace/close")
+        for url in ("/git/branches", "/git/log?limit=5", "/git/blame?path=calc.py"):
+            resp = self.client.get(url)
+            body = resp.json()
+            self.assertFalse(body["success"])
+            self.assertEqual(body["error"]["code"], "NO_ACTIVE_WORKSPACE")
+            self.assertEqual(body["specVersion"], "spec-v1.0.0")
+
+        # Open non-git workspace: graceful isGit=False responses
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        br_nogit = self.client.get("/git/branches").json()
+        self.assertTrue(br_nogit["success"])
+        self.assertFalse(br_nogit["data"]["isGit"])
+        self.assertEqual(br_nogit["data"]["branches"], [])
+        self.assertEqual(br_nogit["specVersion"], "spec-v1.0.0")
+
+        log_nogit = self.client.get("/git/log").json()
+        self.assertTrue(log_nogit["success"])
+        self.assertFalse(log_nogit["data"]["isGit"])
+        self.assertEqual(log_nogit["data"]["commits"], [])
+
+        # Initialize git repo and create 2 commits + a second local branch (no checkout mutation via API)
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@intellego.ai"], cwd=self.test_dir, capture_output=True, check=True)
+
+        calc_path = os.path.join(self.test_dir, "calc.py")
+        with open(calc_path, "w", encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+        self.client.post("/git/commit", json={"message": "first commit"})
+
+        with open(calc_path, "a", encoding="utf-8") as f:
+            f.write("\ndef sub(a, b):\n    return a - b\n")
+        self.client.post("/git/commit", json={"message": "second commit|with pipe"})
+
+        subprocess.run(["git", "branch", "feature/readonly"], cwd=self.test_dir, capture_output=True, check=True)
+
+        # GET /git/branches
+        br_resp = self.client.get("/git/branches")
+        self.assertEqual(br_resp.status_code, 200)
+        br_data = br_resp.json()
+        self.assertTrue(br_data["success"])
+        self.assertEqual(br_data["specVersion"], "spec-v1.0.0")
+        self.assertTrue(br_data["data"]["isGit"])
+        self.assertEqual(br_data["data"]["current"], "main")
+        self.assertFalse(br_data["data"]["detached"])
+        self.assertIn("main", br_data["data"]["branches"])
+        self.assertIn("feature/readonly", br_data["data"]["branches"])
+
+        # GET /git/log?limit=1 and default limit
+        log_one = self.client.get("/git/log?limit=1").json()
+        self.assertTrue(log_one["success"])
+        self.assertEqual(log_one["specVersion"], "spec-v1.0.0")
+        self.assertEqual(len(log_one["data"]["commits"]), 1)
+        c0 = log_one["data"]["commits"][0]
+        for key in ("hash", "shortHash", "author", "date", "subject"):
+            self.assertIn(key, c0)
+        self.assertEqual(c0["author"], "Intellego Test")
+        self.assertEqual(c0["subject"], "second commit|with pipe")
+        self.assertEqual(len(c0["hash"]), 40)
+
+        log_all = self.client.get("/git/log?limit=20").json()
+        self.assertEqual(len(log_all["data"]["commits"]), 2)
+        self.assertEqual(log_all["data"]["commits"][1]["subject"], "first commit")
+
+        # GET /git/blame?path=calc.py
+        blame_resp = self.client.get("/git/blame", params={"path": "calc.py"})
+        self.assertEqual(blame_resp.status_code, 200)
+        blame_data = blame_resp.json()
+        self.assertTrue(blame_data["success"])
+        self.assertEqual(blame_data["specVersion"], "spec-v1.0.0")
+        self.assertEqual(blame_data["data"]["path"], "calc.py")
+        lines = blame_data["data"]["lines"]
+        self.assertGreaterEqual(len(lines), 4)
+        self.assertEqual(lines[0]["line"], 1)
+        self.assertEqual(lines[0]["author"], "Intellego Test")
+        self.assertIn("def add(a, b):", lines[0]["content"])
+        self.assertEqual(lines[0]["summary"], "first commit")
+        self.assertEqual(lines[-1]["summary"], "second commit|with pipe")
+
+        # Traversal outside workspace MUST return 403
+        outside_file = os.path.join(os.path.dirname(self.test_dir), "outside_secret.txt")
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("secret\n")
+        try:
+            trav_rel = self.client.get("/git/blame", params={"path": "../outside_secret.txt"})
+            self.assertEqual(trav_rel.status_code, 403)
+            self.assertFalse(trav_rel.json()["success"])
+            self.assertEqual(trav_rel.json()["error"]["code"], "PATH_TRAVERSAL_DENIED")
+
+            trav_abs = self.client.get("/git/blame", params={"path": outside_file})
+            self.assertEqual(trav_abs.status_code, 403)
+            self.assertFalse(trav_abs.json()["success"])
+        finally:
+            if os.path.exists(outside_file):
+                os.remove(outside_file)
+
+        # Missing path param -> 400; missing in-workspace file -> 404
+        missing_param = self.client.get("/git/blame")
+        self.assertEqual(missing_param.status_code, 400)
+        missing_file = self.client.get("/git/blame", params={"path": "does_not_exist.py"})
+        self.assertEqual(missing_file.status_code, 404)
+
+    # 38. Phase 10 approval-gated git mutations & preview-gated docs generation
+    def test_38_git_gated_mutations_and_docs_preview(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Intellego Test"], cwd=self.test_dir, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@intellego.ai"], cwd=self.test_dir, capture_output=True, check=True)
+
+        calc_path = os.path.join(self.test_dir, "calc.py")
+        with open(calc_path, "w", encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+        self.client.post("/git/commit", json={"message": "initial commit"})
+        self.client.post("/workspace/index")
+
+        # 1. Approval gate: approved=false / omitted MUST return 400 APPROVAL_REQUIRED
+        for path, payload in (
+            ("/git/branch/create", {"name": "feat/test"}),
+            ("/git/branch/create", {"name": "feat/test", "approved": False}),
+            ("/git/checkout", {"branch": "main", "approved": False}),
+            ("/git/stash", {"message": "wip", "approved": False}),
+            ("/git/stash/pop", {"ref": "stash@{0}", "approved": False}),
+        ):
+            r = self.client.post(path, json=payload)
+            self.assertEqual(r.status_code, 400, f"Expected 400 for {path} with {payload}")
+            body = r.json()
+            self.assertFalse(body["success"])
+            self.assertEqual(body["error"]["code"], "APPROVAL_REQUIRED")
+            self.assertEqual(body["specVersion"], "spec-v1.0.0")
+
+        # 2. Branch name validation rejects unsafe names
+        for bad_name in ("-evil", "a..b", "bad name", "foo;rm -rf /", "a@{1}", "x.lock"):
+            r = self.client.post("/git/branch/create", json={"name": bad_name, "approved": True})
+            self.assertEqual(r.status_code, 400, f"Expected 400 for branch '{bad_name}'")
+            self.assertEqual(r.json()["error"]["code"], "INVALID_BRANCH_NAME")
+
+        # 3. Approved branch create + checkout
+        c_res = self.client.post("/git/branch/create", json={"name": "feat/wave2", "approved": True})
+        self.assertEqual(c_res.status_code, 200)
+        self.assertTrue(c_res.json()["success"])
+        self.assertEqual(self.client.get("/git/branches").json()["data"]["current"], "main")
+
+        co_res = self.client.post("/git/checkout", json={"branch": "feat/wave2", "approved": True})
+        self.assertEqual(co_res.status_code, 200)
+        self.assertEqual(self.client.get("/git/branches").json()["data"]["current"], "feat/wave2")
+
+        # Missing branch checkout -> 404
+        co_missing = self.client.post("/git/checkout", json={"branch": "nope/missing", "approved": True})
+        self.assertEqual(co_missing.status_code, 404)
+
+        # 4. Stash push, list, pop (invalid ref rejected)
+        with open(calc_path, "a", encoding="utf-8") as f:
+            f.write("\n# stashed line\n")
+        st_res = self.client.post("/git/stash", json={"message": "save calc", "approved": True})
+        self.assertEqual(st_res.status_code, 200)
+        self.assertTrue(st_res.json()["success"])
+
+        st_list = self.client.get("/git/stashes").json()
+        self.assertTrue(st_list["success"])
+        self.assertEqual(st_list["specVersion"], "spec-v1.0.0")
+        self.assertEqual(len(st_list["data"]["stashes"]), 1)
+        self.assertIn("save calc", st_list["data"]["stashes"][0]["message"])
+
+        bad_pop = self.client.post("/git/stash/pop", json={"ref": "--drop", "approved": True})
+        self.assertEqual(bad_pop.status_code, 400)
+        self.assertEqual(bad_pop.json()["error"]["code"], "INVALID_STASH_REF")
+
+        pop_res = self.client.post("/git/stash/pop", json={"ref": "stash@{0}", "approved": True})
+        self.assertEqual(pop_res.status_code, 200)
+        with open(calc_path, "r", encoding="utf-8") as f:
+            self.assertIn("# stashed line", f.read())
+
+        # 5. POST /docs/generate creates preview ONLY — never writes to disk before /edit/apply
+        readme_path = os.path.join(self.test_dir, "README.md")
+        self.assertFalse(os.path.exists(readme_path))
+        bad_doc = self.client.post("/docs/generate", json={"target": "../evil.md"})
+        self.assertEqual(bad_doc.status_code, 400)
+        self.assertEqual(bad_doc.json()["error"]["code"], "INVALID_DOC_TARGET")
+
+        doc_resp = self.client.post("/docs/generate", json={"target": "README.md"})
+        self.assertEqual(doc_resp.status_code, 200)
+        doc_body = doc_resp.json()
+        self.assertTrue(doc_body["success"])
+        self.assertEqual(doc_body["specVersion"], "spec-v1.0.0")
+        preview_id = doc_body["data"]["previewId"]
+        self.assertTrue(preview_id)
+        self.assertTrue(doc_body["data"]["requiresApproval"])
+        self.assertIn("Python", doc_body["data"]["proposed_content"])
+        self.assertIn("feat/wave2", doc_body["data"]["proposed_content"])
+        # Disk must still NOT contain README.md until explicit apply
+        self.assertFalse(os.path.exists(readme_path))
+
+        # Explicit apply writes README.md
+        apply_res = self.client.post("/edit/apply", json={"previewId": preview_id}).json()
+        self.assertTrue(apply_res["success"])
+        self.assertTrue(os.path.exists(readme_path))
 
 
 if __name__ == "__main__":

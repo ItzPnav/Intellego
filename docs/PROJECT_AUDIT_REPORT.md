@@ -1,6 +1,10 @@
 # Intellego — Comprehensive Project Completion & Subsystem Audit Report
 
+> [!IMPORTANT]
+> **Historical Baseline — Superseded.** This report captures the **2026-10-31** pre-remediation baseline (72% functional MVP). All four primary architectural gaps identified below (Tree-sitter AST parsing, LangGraph multi-agent orchestration, Context Engine retrieval, and Electron sidecar supervision) plus `engine/demo_cli.py` removal were subsequently resolved during V1 completion. See [`docs/LLM_COUNCIL_VERDICT.md`](LLM_COUNCIL_VERDICT.md), [`docs/V1_EDIT_AND_DIFF_LEDGER.md`](V1_EDIT_AND_DIFF_LEDGER.md), [`../PROGRESS.md`](../PROGRESS.md), and [`../Final Year Project Memory/Content/STATUS.md`](../Final%20Year%20Project%20Memory/Content/STATUS.md) for current status. Historical findings below are preserved verbatim for audit traceability.
+
 **Audit Date:** 2026-10-31  
+**Report Status:** Historical Baseline (Superseded by V1 Completion)  
 **Integrity Mode:** Development  
 **Auditing Orchestrator:** Project Orchestrator (`e3a51ad0-5ae4-49c3-adbd-7e6b97210301`)  
 **Reference Specifications:** `docs/PRD.md`, `docs/PROJECT.md`, `docs/FEATURES.md`, `docs/SPEC.md`, `docs/IMPLEMENTATION.md`, `GEMINI.md`, `README.md`, `HOW_TO_RUN.md`, `Final Year Project Memory/Content/`  

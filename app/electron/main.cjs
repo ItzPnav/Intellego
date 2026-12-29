@@ -5,6 +5,76 @@ const net = require('net');
 const http = require('http');
 const { spawn, execFileSync } = require('child_process');
 
+let updateState = {
+  status: 'idle', // 'idle' | 'unconfigured' | 'checking' | 'available' | 'none' | 'error'
+  currentVersion: app.getVersion(),
+  availableVersion: null,
+  error: null
+};
+let autoUpdaterInstance = null;
+
+function isUpdateFeedConfigured() {
+  if (process.env.INTELLEGO_UPDATE_URL) {
+    return true;
+  }
+  if (!app.isPackaged) {
+    return false;
+  }
+  try {
+    return fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'));
+  } catch {
+    return false;
+  }
+}
+
+function setUpdateState(partial) {
+  updateState = { ...updateState, ...partial };
+  const snapshot = { ...updateState };
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('update:status', snapshot);
+    }
+  }
+}
+
+function getAutoUpdater() {
+  if (autoUpdaterInstance) return autoUpdaterInstance;
+  const { autoUpdater } = require('electron-updater');
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
+  if (process.env.INTELLEGO_UPDATE_URL) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: process.env.INTELLEGO_UPDATE_URL });
+  }
+  autoUpdater.on('checking-for-update', () => {
+    setUpdateState({ status: 'checking', error: null });
+  });
+  autoUpdater.on('update-available', (info) => {
+    setUpdateState({ status: 'available', availableVersion: info?.version || null, error: null });
+  });
+  autoUpdater.on('update-not-available', () => {
+    setUpdateState({ status: 'none', availableVersion: null, error: null });
+  });
+  autoUpdater.on('error', (err) => {
+    setUpdateState({ status: 'error', error: err?.message || String(err) });
+  });
+  autoUpdaterInstance = autoUpdater;
+  return autoUpdaterInstance;
+}
+
+async function checkForUpdates() {
+  if (!app.isPackaged || !isUpdateFeedConfigured()) {
+    setUpdateState({ status: 'unconfigured', error: null });
+    return { ...updateState };
+  }
+  try {
+    const updater = getAutoUpdater();
+    await updater.checkForUpdates();
+  } catch (err) {
+    setUpdateState({ status: 'error', error: err?.message || String(err) });
+  }
+  return { ...updateState };
+}
+
 let sidecarProc = null;
 let engineGeneration = 0;
 
@@ -31,18 +101,35 @@ function setEngineState(partial) {
   emitEngineStatus();
 }
 
-function resolvePythonExecutable() {
+function resolveEngineDir() {
+  if (process.env.INTELLEGO_ENGINE_DIR) {
+    return process.env.INTELLEGO_ENGINE_DIR;
+  }
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'engine');
+  }
+  return path.resolve(__dirname, '../../engine');
+}
+
+function resolvePythonExecutable(engineDir = resolveEngineDir()) {
   if (process.env.INTELLEGO_PYTHON) {
-    return process.env.INTELLEGO_PYTHON;
+    return { executable: process.env.INTELLEGO_PYTHON, fallbackToSystem: false };
   }
   const isWin = process.platform === 'win32';
-  const venvPython = isWin
-    ? path.resolve(__dirname, '../../engine/.venv/Scripts/python.exe')
-    : path.resolve(__dirname, '../../engine/.venv/bin/python');
+  const relVenv = isWin
+    ? path.join('.venv', 'Scripts', 'python.exe')
+    : path.join('.venv', 'bin', 'python');
+  const venvPython = path.join(engineDir, relVenv);
   if (fs.existsSync(venvPython)) {
-    return venvPython;
+    return { executable: venvPython, fallbackToSystem: false };
   }
-  return isWin ? 'python' : 'python3';
+  if (app.isPackaged) {
+    const resourcesVenv = path.join(process.resourcesPath, relVenv);
+    if (fs.existsSync(resourcesVenv)) {
+      return { executable: resourcesVenv, fallbackToSystem: false };
+    }
+  }
+  return { executable: isWin ? 'python' : 'python3', fallbackToSystem: true };
 }
 
 function probePort(port, host = '127.0.0.1') {
@@ -164,8 +251,19 @@ async function startEngine() {
   const skipSpawn = process.env.INTELLEGO_SKIP_SPAWN === '1';
 
   if (!skipSpawn) {
-    const pythonExec = resolvePythonExecutable();
-    const engineDir = path.resolve(__dirname, '../../engine');
+    const engineDir = resolveEngineDir();
+    if (!fs.existsSync(engineDir)) {
+      setEngineState({
+        status: 'failed',
+        error: `Engine directory not found: ${engineDir}`
+      });
+      return { ...engineState };
+    }
+
+    const { executable: pythonExec, fallbackToSystem } = resolvePythonExecutable(engineDir);
+    const missingVenvHint = app.isPackaged && fallbackToSystem
+      ? ` (bundled Python .venv not found under ${engineDir}; install engine dependencies or set INTELLEGO_PYTHON)`
+      : '';
     const args = [
       '-m', 'uvicorn', 'main:app',
       '--host', '127.0.0.1',
@@ -189,7 +287,7 @@ async function startEngine() {
     } catch (spawnErr) {
       setEngineState({
         status: 'failed',
-        error: `Failed to spawn Python sidecar (${pythonExec}): ${spawnErr.message}`
+        error: `Failed to spawn Python sidecar (${pythonExec}): ${spawnErr.message}${missingVenvHint}`
       });
       return { ...engineState };
     }
@@ -207,7 +305,7 @@ async function startEngine() {
 
     proc.on('error', (err) => {
       if (gen === engineGeneration) {
-        const errorMsg = `Sidecar process error (${pythonExec}): ${err.message}`;
+        const errorMsg = `Sidecar process error (${pythonExec}): ${err.message}${missingVenvHint}`;
         earlyExitError = errorMsg;
         if (engineState.status === 'ready') {
           setEngineState({
@@ -224,7 +322,7 @@ async function startEngine() {
       }
       if (gen === engineGeneration) {
         const detail = stderrLog.trim();
-        const exitMsg = `Sidecar exited prematurely (code=${code}, signal=${signal})${detail ? `: ${detail}` : ''}`;
+        const exitMsg = `Sidecar exited prematurely (code=${code}, signal=${signal})${detail ? `: ${detail}` : ''}${missingVenvHint}`;
         if (engineState.status === 'starting') {
           earlyExitError = exitMsg;
         } else if (engineState.status === 'ready') {
@@ -331,6 +429,12 @@ ipcMain.handle('engine:getConfig', () => ({ ...engineState }));
 
 ipcMain.handle('engine:restart', async () => {
   return await restartEngine();
+});
+
+ipcMain.handle('update:getStatus', () => ({ ...updateState }));
+
+ipcMain.handle('update:check', async () => {
+  return await checkForUpdates();
 });
 
 app.whenReady().then(() => {

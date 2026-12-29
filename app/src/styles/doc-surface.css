@@ -217,6 +217,89 @@
   font-weight: bold;
 }
 
+.doc-surface .diff-hunk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  background-color: var(--paper-dim);
+  border: 2px solid var(--ink);
+}
+
+.doc-surface .diff-hunk-block {
+  border: 2px solid var(--ink);
+  margin-bottom: 12px;
+  background-color: var(--paper);
+}
+
+.doc-surface .diff-hunk-block:last-child {
+  margin-bottom: 0;
+}
+
+.doc-surface .diff-hunk-block.is-rejected {
+  border-style: dashed;
+  border-color: var(--muted);
+  opacity: 0.65;
+}
+
+.doc-surface .diff-hunk-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background-color: var(--paper-dim);
+  border-bottom: 2px solid var(--ink);
+  font-size: 12px;
+  font-weight: bold;
+  color: var(--ink);
+}
+
+.doc-surface .diff-hunk-block.is-rejected .diff-hunk-header {
+  border-bottom: 1px dashed var(--muted);
+  color: var(--muted);
+}
+
+.doc-surface .diff-hunk-toggle {
+  background-color: var(--ink);
+  color: var(--paper);
+  border: 2px solid var(--ink);
+  padding: 3px 10px;
+  font-family: 'Courier New', ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: bold;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.doc-surface .diff-hunk-toggle:hover:not(:disabled) {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.doc-surface .diff-hunk-toggle.is-rejected {
+  background-color: var(--paper);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.doc-surface .diff-hunk-toggle.is-rejected:hover:not(:disabled) {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.doc-surface .diff-hunk-block.is-rejected .diff-line-add,
+.doc-surface .diff-hunk-block.is-rejected .diff-line-del {
+  text-decoration: line-through;
+}
+
 /* Error / Rejection Banner in System B */
 .doc-surface .doc-error-panel {
   background-color: #fbeee9;

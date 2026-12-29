@@ -1360,7 +1360,7 @@ export default function GraphExplorer({ onToast, activeWorkspace }) {
 
     try {
       canvasRef.current?.releasePointerCapture?.(drag.pointerId);
-    } catch {}
+    } catch { /* ignore if pointer capture already released */ }
 
     const wasClick = drag.moved < 5;
 

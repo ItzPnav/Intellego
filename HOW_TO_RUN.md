@@ -57,15 +57,33 @@ If you want to run the backend manually on port `8000` while debugging in Vite:
 ## Running Automated Verification Suites
 
 ```powershell
-# 1. Backend unit & integration tests (27 tests)
-.\engine\.venv\Scripts\python.exe .\engine\test_suite.py -v
+# 1. Backend unit & integration tests (38 tests) + benchmarks (3 tests)
+.\engine\.venv\Scripts\python.exe -m unittest engine/test_suite.py engine/test_benchmarks.py
 
-# 2. Frontend service unit tests (9 tests)
+# 2. Backend & frontend lint checks (both blocking in CI)
+.\engine\.venv\Scripts\ruff.exe check engine/
+Push-Location app; node node_modules/eslint/bin/eslint.js src --quiet; Pop-Location
+
+# 3. Frontend service unit tests (17 tests)
 npm --prefix app test
 
-# 3. Production Vite bundle build
+# 4. Production Vite bundle build
 npm --prefix app run build
 
-# 4. Full Playwright + Electron End-to-End (E2E) verification
+# 5. Full Playwright + Electron End-to-End (E2E) verification
 npm --prefix app run e2e
 ```
+
+---
+
+## Packaging the Desktop App (Windows)
+
+```powershell
+# Unpacked app bundle (app/release/win-unpacked/)
+npm --prefix app run pack
+
+# Full Windows NSIS installer (app/release/Intellego-0.1.0-win-x64.exe)
+npm --prefix app run dist:win
+```
+
+`app/electron-builder.yml` targets Windows (`nsis`), macOS (`dmg`), and Linux (`AppImage`) and copies `engine/` into `resources/engine/` while excluding `.venv`, `__pycache__`, `.env*`, `.intellego`, `test_*.py`, `test_preview_demo.txt`, `*.pyc`, `*.pyo`, `.pytest_cache`, and `.ruff_cache`. Auto-updates (`electron-updater`) are opt-in only (`autoDownload = false`, checked only when packaged and a feed is configured).

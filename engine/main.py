@@ -3,6 +3,7 @@ import json
 import math
 import os
 import posixpath
+import re
 import subprocess
 import threading
 import uuid
@@ -263,6 +264,30 @@ class ApplyEditRequest(BaseModel):
 
 class CommitRequest(BaseModel):
     message: str
+
+
+class GitBranchCreateRequest(BaseModel):
+    name: str
+    approved: bool = False
+
+
+class GitCheckoutRequest(BaseModel):
+    branch: str
+    approved: bool = False
+
+
+class GitStashRequest(BaseModel):
+    message: Optional[str] = None
+    approved: bool = False
+
+
+class GitStashPopRequest(BaseModel):
+    ref: Optional[str] = None
+    approved: bool = False
+
+
+class DocsGenerateRequest(BaseModel):
+    target: str = "README.md"
 
 
 class UpdateConfigRequest(BaseModel):
@@ -1047,6 +1072,957 @@ def git_diff():
             "Failed to retrieve git diff",
             error={"code": "GIT_DIFF_FAILED", "detail": str(e)},
         )
+
+
+def _is_git_repo(real_root: str) -> bool:
+    check_res = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=real_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return check_res.returncode == 0
+
+
+@app.get("/git/branches")
+def git_branches():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return get_envelope(
+                True,
+                "Not a git repository",
+                {"current": None, "branches": [], "detached": False, "isGit": False},
+            )
+
+        cur_res = subprocess.run(
+            ["git", "branch", "--show-current"],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        current_branch = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+        detached = False
+        if not current_branch:
+            head_res = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=real_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            head_ref = head_res.stdout.strip() if head_res.returncode == 0 else ""
+            if head_ref == "HEAD":
+                current_branch = "HEAD"
+                detached = True
+            elif head_ref:
+                current_branch = head_ref
+
+        list_res = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        branches = (
+            [b.strip() for b in list_res.stdout.splitlines() if b.strip()]
+            if list_res.returncode == 0
+            else []
+        )
+
+        return get_envelope(
+            True,
+            "Git branches retrieved",
+            {
+                "current": current_branch or None,
+                "branches": branches,
+                "detached": detached,
+                "isGit": True,
+            },
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to retrieve git branches",
+            error={"code": "GIT_BRANCHES_FAILED", "detail": str(e)},
+        )
+
+
+@app.get("/git/log")
+def git_log(limit: int = 20):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    safe_limit = max(1, min(int(limit), 200))
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return get_envelope(
+                True,
+                "Not a git repository",
+                {"commits": [], "isGit": False},
+            )
+
+        log_res = subprocess.run(
+            [
+                "git",
+                "log",
+                f"-n{safe_limit}",
+                "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+            ],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if log_res.returncode != 0:
+            return get_envelope(
+                True,
+                "No commits available",
+                {"commits": [], "isGit": True},
+            )
+
+        commits: List[Dict[str, str]] = []
+        for line in log_res.stdout.splitlines():
+            if not line:
+                continue
+            parts = line.split("\x1f", 4)
+            if len(parts) == 5:
+                commits.append(
+                    {
+                        "hash": parts[0],
+                        "shortHash": parts[1],
+                        "author": parts[2],
+                        "date": parts[3],
+                        "subject": parts[4],
+                    }
+                )
+
+        return get_envelope(
+            True,
+            "Git log retrieved",
+            {"commits": commits, "isGit": True},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to retrieve git log",
+            error={"code": "GIT_LOG_FAILED", "detail": str(e)},
+        )
+
+
+def _parse_git_blame_porcelain(output: str) -> List[Dict[str, Any]]:
+    lines: List[Dict[str, Any]] = []
+    commit_meta: Dict[str, Dict[str, str]] = {}
+    current_sha: Optional[str] = None
+    current_line = 0
+
+    for raw in output.splitlines():
+        if raw.startswith("\t"):
+            if current_sha is not None:
+                meta = commit_meta.get(current_sha, {})
+                lines.append(
+                    {
+                        "line": current_line,
+                        "hash": current_sha,
+                        "shortHash": current_sha[:7],
+                        "author": meta.get("author", ""),
+                        "date": meta.get("date", ""),
+                        "summary": meta.get("summary", ""),
+                        "content": raw[1:],
+                    }
+                )
+            continue
+
+        parts = raw.split()
+        if (
+            len(parts) >= 3
+            and len(parts[0]) == 40
+            and all(ch in "0123456789abcdefABCDEF" for ch in parts[0])
+            and parts[1].isdigit()
+            and parts[2].isdigit()
+        ):
+            current_sha = parts[0]
+            current_line = int(parts[2])
+            commit_meta.setdefault(current_sha, {})
+            continue
+
+        if current_sha is None:
+            continue
+
+        meta = commit_meta.setdefault(current_sha, {})
+        if raw.startswith("author "):
+            meta["author"] = raw[len("author "):]
+        elif raw.startswith("author-time "):
+            ts_str = raw[len("author-time "):].strip()
+            try:
+                meta["date"] = datetime.fromtimestamp(
+                    int(ts_str), tz=datetime.now().astimezone().tzinfo
+                ).astimezone().isoformat()
+            except (ValueError, OSError):
+                meta["date"] = ts_str
+        elif raw.startswith("summary "):
+            meta["summary"] = raw[len("summary "):]
+
+    return lines
+
+
+@app.get("/git/blame")
+def git_blame(path: Optional[str] = None):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    if not path or not path.strip():
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                "File path is required",
+                error={
+                    "code": "MISSING_FILE_PATH",
+                    "detail": "Query parameter 'path' is required.",
+                },
+            ),
+        )
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        validated_target = tool_runtime.validate_workspace_path(real_root, path)
+        real_target = os.path.realpath(validated_target)
+        if os.path.normcase(os.path.commonpath([real_root, real_target])) != os.path.normcase(real_root):
+            raise ValueError(f"Path traversal detected: '{path}' is outside workspace root.")
+    except ValueError as e:
+        msg = str(e)
+        lower_msg = msg.lower()
+        if "traversal" in lower_msg or "outside" in lower_msg or "different drive" in lower_msg:
+            return JSONResponse(
+                status_code=403,
+                content=get_envelope(
+                    False,
+                    "Path outside workspace root",
+                    error={"code": "PATH_TRAVERSAL_DENIED", "detail": msg},
+                ),
+            )
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                msg,
+                error={"code": "INVALID_FILE_PATH", "detail": msg},
+            ),
+        )
+
+    rel_path = os.path.relpath(real_target, real_root).replace("\\", "/")
+    if not os.path.isfile(real_target):
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(
+                False,
+                "File not found",
+                error={
+                    "code": "FILE_NOT_FOUND",
+                    "detail": f"File '{rel_path}' does not exist in workspace.",
+                },
+            ),
+        )
+
+    try:
+        if not _is_git_repo(real_root):
+            return get_envelope(
+                True,
+                "Not a git repository",
+                {"path": rel_path, "lines": [], "isGit": False},
+            )
+
+        blame_res = subprocess.run(
+            ["git", "blame", "--porcelain", "--", rel_path],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if blame_res.returncode != 0:
+            err_detail = (
+                blame_res.stderr or blame_res.stdout or "Failed to run git blame."
+            ).strip()
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Git blame failed",
+                    error={"code": "GIT_BLAME_FAILED", "detail": err_detail},
+                ),
+            )
+
+        lines = _parse_git_blame_porcelain(blame_res.stdout)
+        return get_envelope(
+            True,
+            "Git blame retrieved",
+            {"path": rel_path, "lines": lines, "isGit": True},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to retrieve git blame",
+            error={"code": "GIT_BLAME_ERROR", "detail": str(e)},
+        )
+
+
+_BRANCH_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\\`'\";&|<>()!\x00-\x1f\x7f]")
+_STASH_REF_RE = re.compile(r"^stash@\{\d+\}$")
+_ALLOWED_DOC_TARGETS: Set[str] = {"README.md", "ARCHITECTURE.md"}
+
+
+def _require_approval(approved: bool, action: str) -> Optional[JSONResponse]:
+    if approved is not True:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                f"Explicit user approval is required to {action}",
+                error={
+                    "code": "APPROVAL_REQUIRED",
+                    "detail": f"Pass approved=true after explicit user confirmation to {action}.",
+                },
+            ),
+        )
+    return None
+
+
+def _validate_branch_name(raw_name: str, real_root: str) -> Tuple[Optional[str], Optional[str]]:
+    name = (raw_name or "").strip()
+    if not name:
+        return None, "Branch name cannot be empty."
+    if len(name) > 128:
+        return None, "Branch name is too long (max 128 characters)."
+    if name.startswith("-") or name.startswith("/") or name.endswith("/") or name.endswith("."):
+        return None, f"Invalid branch name '{name}'."
+    if ".." in name or "@{" in name or "//" in name or name.endswith(".lock"):
+        return None, f"Invalid branch name '{name}'."
+    if _BRANCH_FORBIDDEN_RE.search(name):
+        return None, f"Branch name '{name}' contains forbidden characters."
+
+    chk = subprocess.run(
+        ["git", "check-ref-format", "--branch", name],
+        cwd=real_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if chk.returncode != 0:
+        return None, (chk.stderr or chk.stdout or f"Invalid git branch name '{name}'.").strip()
+    return name, None
+
+
+@app.post("/git/branch/create")
+def git_branch_create(req: GitBranchCreateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "create a git branch")
+    if gate_err is not None:
+        return gate_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Not a git repository",
+                    error={"code": "NOT_A_GIT_REPO", "detail": "Workspace is not a git repository."},
+                ),
+            )
+
+        branch_name, val_err = _validate_branch_name(req.name, real_root)
+        if val_err or not branch_name:
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Invalid branch name",
+                    error={"code": "INVALID_BRANCH_NAME", "detail": val_err or "Invalid branch name."},
+                ),
+            )
+
+        res = subprocess.run(
+            ["git", "branch", "--", branch_name],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            err_detail = (res.stderr or res.stdout or "Failed to create branch.").strip()
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Git branch create failed",
+                    error={"code": "GIT_BRANCH_CREATE_FAILED", "detail": err_detail},
+                ),
+            )
+
+        return get_envelope(
+            True,
+            f"Branch '{branch_name}' created",
+            {"branch": branch_name, "created": True},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to create git branch",
+            error={"code": "GIT_BRANCH_CREATE_ERROR", "detail": str(e)},
+        )
+
+
+@app.post("/git/checkout")
+def git_checkout(req: GitCheckoutRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "checkout a git branch")
+    if gate_err is not None:
+        return gate_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Not a git repository",
+                    error={"code": "NOT_A_GIT_REPO", "detail": "Workspace is not a git repository."},
+                ),
+            )
+
+        branch_name, val_err = _validate_branch_name(req.branch, real_root)
+        if val_err or not branch_name:
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Invalid branch name",
+                    error={"code": "INVALID_BRANCH_NAME", "detail": val_err or "Invalid branch name."},
+                ),
+            )
+
+        exists_res = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if exists_res.returncode != 0:
+            return JSONResponse(
+                status_code=404,
+                content=get_envelope(
+                    False,
+                    "Branch not found",
+                    error={
+                        "code": "BRANCH_NOT_FOUND",
+                        "detail": f"Local branch '{branch_name}' does not exist.",
+                    },
+                ),
+            )
+
+        res = subprocess.run(
+            ["git", "checkout", branch_name],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            err_detail = (res.stderr or res.stdout or "Failed to checkout branch.").strip()
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Git checkout failed",
+                    error={"code": "GIT_CHECKOUT_FAILED", "detail": err_detail},
+                ),
+            )
+
+        return get_envelope(
+            True,
+            f"Switched to branch '{branch_name}'",
+            {"branch": branch_name, "checkedOut": True},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to checkout git branch",
+            error={"code": "GIT_CHECKOUT_ERROR", "detail": str(e)},
+        )
+
+
+@app.get("/git/stashes")
+def git_stashes():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return get_envelope(
+                True,
+                "Not a git repository",
+                {"stashes": [], "isGit": False},
+            )
+
+        res = subprocess.run(
+            ["git", "stash", "list", "--pretty=format:%gd%x1f%H%x1f%aI%x1f%gs"],
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            return get_envelope(
+                True,
+                "No stashes available",
+                {"stashes": [], "isGit": True},
+            )
+
+        stashes: List[Dict[str, str]] = []
+        for line in res.stdout.splitlines():
+            if not line:
+                continue
+            parts = line.split("\x1f", 3)
+            if len(parts) == 4:
+                stashes.append(
+                    {
+                        "ref": parts[0],
+                        "hash": parts[1],
+                        "date": parts[2],
+                        "message": parts[3],
+                    }
+                )
+
+        return get_envelope(
+            True,
+            "Git stashes retrieved",
+            {"stashes": stashes, "isGit": True},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to list git stashes",
+            error={"code": "GIT_STASH_LIST_FAILED", "detail": str(e)},
+        )
+
+
+@app.post("/git/stash")
+def git_stash_push(req: GitStashRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "stash working tree changes")
+    if gate_err is not None:
+        return gate_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Not a git repository",
+                    error={"code": "NOT_A_GIT_REPO", "detail": "Workspace is not a git repository."},
+                ),
+            )
+
+        cmd = ["git", "stash", "push"]
+        clean_msg = (req.message or "").strip()
+        if clean_msg:
+            cmd.extend(["-m", clean_msg])
+        cmd.extend(["--", ":^.intellego"])
+
+        res = subprocess.run(
+            cmd,
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            err_detail = (res.stderr or res.stdout or "Failed to stash changes.").strip()
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Git stash failed",
+                    error={"code": "GIT_STASH_FAILED", "detail": err_detail},
+                ),
+            )
+
+        out = (res.stdout or res.stderr or "").strip()
+        if "no local changes to save" in out.lower():
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "No local changes to stash",
+                    error={"code": "NOTHING_TO_STASH", "detail": out},
+                ),
+            )
+
+        return get_envelope(
+            True,
+            "Changes stashed successfully",
+            {"output": out, "message": clean_msg or None},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to stash changes",
+            error={"code": "GIT_STASH_ERROR", "detail": str(e)},
+        )
+
+
+@app.post("/git/stash/pop")
+def git_stash_pop(req: GitStashPopRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "pop a git stash")
+    if gate_err is not None:
+        return gate_err
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    try:
+        if not _is_git_repo(real_root):
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Not a git repository",
+                    error={"code": "NOT_A_GIT_REPO", "detail": "Workspace is not a git repository."},
+                ),
+            )
+
+        cmd = ["git", "stash", "pop"]
+        clean_ref = (req.ref or "").strip()
+        if clean_ref:
+            if not _STASH_REF_RE.match(clean_ref):
+                return JSONResponse(
+                    status_code=400,
+                    content=get_envelope(
+                        False,
+                        "Invalid stash reference",
+                        error={
+                            "code": "INVALID_STASH_REF",
+                            "detail": "Stash reference must match format stash@{N}.",
+                        },
+                    ),
+                )
+            cmd.append(clean_ref)
+
+        res = subprocess.run(
+            cmd,
+            cwd=real_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            err_detail = (res.stderr or res.stdout or "Failed to pop stash.").strip()
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    "Git stash pop failed",
+                    error={"code": "GIT_STASH_POP_FAILED", "detail": err_detail},
+                ),
+            )
+
+        return get_envelope(
+            True,
+            "Stash popped successfully",
+            {"ref": clean_ref or "stash@{0}", "output": (res.stdout or "").strip()},
+        )
+    except Exception as e:
+        return get_envelope(
+            False,
+            "Failed to pop git stash",
+            error={"code": "GIT_STASH_POP_ERROR", "detail": str(e)},
+        )
+
+
+def _detect_stack_from_workspace(real_root: str, file_paths: List[str]) -> List[str]:
+    ext_labels = {
+        ".py": "Python",
+        ".js": "JavaScript",
+        ".jsx": "React (JSX)",
+        ".ts": "TypeScript",
+        ".tsx": "React (TSX)",
+        ".go": "Go",
+        ".rs": "Rust",
+        ".java": "Java",
+        ".css": "CSS",
+        ".html": "HTML",
+    }
+    detected: List[str] = []
+    seen_ext = {os.path.splitext(fp)[1].lower() for fp in file_paths}
+    for ext, label in ext_labels.items():
+        if ext in seen_ext:
+            detected.append(label)
+
+    manifests = (
+        ("package.json", "Node.js / npm"),
+        ("requirements.txt", "Python pip"),
+        ("pyproject.toml", "Python pyproject"),
+        ("Cargo.toml", "Cargo"),
+        ("go.mod", "Go Modules"),
+    )
+    lower_files = {fp.lower() for fp in file_paths}
+    for fname, label in manifests:
+        if any(fp == fname.lower() or fp.endswith(f"/{fname.lower()}") for fp in lower_files):
+            detected.append(label)
+        elif os.path.isfile(os.path.join(real_root, fname)):
+            detected.append(label)
+
+    # Deduplicate preserving order
+    return list(dict.fromkeys(detected)) or ["General Repository"]
+
+
+def _build_generated_doc(
+    target: str,
+    real_root: str,
+    symbols: List[Dict[str, Any]],
+    file_hashes: Dict[str, str],
+    branch_name: Optional[str],
+    recent_commits: List[Dict[str, str]],
+) -> str:
+    repo_name = os.path.basename(real_root) or "Repository"
+    file_paths = sorted(
+        {fp.replace("\\", "/") for fp in file_hashes.keys() if fp}
+        | {
+            (s.get("file_path") or s.get("filePath") or "").replace("\\", "/")
+            for s in symbols
+            if (s.get("file_path") or s.get("filePath"))
+        }
+    )
+    stack = _detect_stack_from_workspace(real_root, file_paths)
+
+    module_counts: Dict[str, int] = {}
+    kind_counts: Dict[str, int] = {}
+    for s in symbols:
+        fp = (s.get("file_path") or s.get("filePath") or "").replace("\\", "/")
+        if s.get("id") == f"{fp}::file":
+            continue
+        top = fp.split("/", 1)[0] if "/" in fp else "."
+        module_counts[top] = module_counts.get(top, 0) + 1
+        kind = s.get("kind") or "symbol"
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+
+    real_sym_total = sum(kind_counts.values())
+    top_modules = sorted(module_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    lines: List[str] = []
+
+    if target == "ARCHITECTURE.md":
+        lines.append(f"# {repo_name} — Architecture Summary")
+        lines.append("")
+        lines.append(f"Generated from the Intellego Semantic Knowledge Graph ({len(file_paths)} files, {real_sym_total} symbols).")
+        if branch_name:
+            lines.append(f"- Active branch: `{branch_name}`")
+        lines.append(f"- Detected stack: {', '.join(stack)}")
+        lines.append("")
+        lines.append("## Top Modules")
+        if top_modules:
+            for mod, count in top_modules:
+                lines.append(f"- `{mod}` — {count} indexed symbol(s)")
+        else:
+            lines.append("- No indexed modules detected yet.")
+        lines.append("")
+        lines.append("## Symbol Breakdown")
+        if kind_counts:
+            for kind, count in sorted(kind_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                lines.append(f"- `{kind}`: {count}")
+        else:
+            lines.append("- No symbols indexed.")
+        lines.append("")
+        lines.append("## Recent Activity")
+        if recent_commits:
+            for c in recent_commits[:5]:
+                lines.append(f"- `{c['shortHash']}` {c['subject']} ({c['author']})")
+        else:
+            lines.append("- No git commits available.")
+    else:
+        lines.append(f"# {repo_name}")
+        lines.append("")
+        lines.append(f"Repository overview generated from the Intellego Semantic Knowledge Graph ({len(file_paths)} indexed files, {real_sym_total} symbols).")
+        lines.append("")
+        lines.append("## Detected Stack")
+        for item in stack:
+            lines.append(f"- {item}")
+        lines.append("")
+        lines.append("## Repository Structure")
+        if top_modules:
+            for mod, count in top_modules:
+                lines.append(f"- `{mod}` ({count} symbols)")
+        else:
+            for fp in file_paths[:12]:
+                lines.append(f"- `{fp}`")
+        lines.append("")
+        lines.append("## Git Summary")
+        lines.append(f"- Branch: `{branch_name or 'untracked'}`")
+        if recent_commits:
+            lines.append("- Recent commits:")
+            for c in recent_commits[:5]:
+                lines.append(f"  - `{c['shortHash']}` {c['subject']}")
+        else:
+            lines.append("- No git commits available.")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+@app.post("/docs/generate")
+def generate_docs_preview(req: DocsGenerateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    target = (req.target or "").strip()
+    if target not in _ALLOWED_DOC_TARGETS:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                "Invalid documentation target",
+                error={
+                    "code": "INVALID_DOC_TARGET",
+                    "detail": "target must be 'README.md' or 'ARCHITECTURE.md'.",
+                },
+            ),
+        )
+
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    conn = None
+    symbols: List[Dict[str, Any]] = []
+    file_hashes: Dict[str, str] = {}
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        symbols = db.get_symbols(conn, active_workspace["id"])
+        file_hashes = db.get_file_hashes(conn, active_workspace["id"])
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    branch_name: Optional[str] = None
+    recent_commits: List[Dict[str, str]] = []
+    try:
+        if _is_git_repo(real_root):
+            br_res = subprocess.run(
+                ["git", "branch", "--show-current"],
+                cwd=real_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if br_res.returncode == 0:
+                branch_name = br_res.stdout.strip() or None
+            log_res = subprocess.run(
+                ["git", "log", "-n5", "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s"],
+                cwd=real_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if log_res.returncode == 0:
+                for line in log_res.stdout.splitlines():
+                    parts = line.split("\x1f", 4)
+                    if len(parts) == 5:
+                        recent_commits.append(
+                            {
+                                "hash": parts[0],
+                                "shortHash": parts[1],
+                                "author": parts[2],
+                                "date": parts[3],
+                                "subject": parts[4],
+                            }
+                        )
+    except Exception:
+        pass
+
+    doc_content = _build_generated_doc(
+        target, real_root, symbols, file_hashes, branch_name, recent_commits
+    )
+    target_abs = os.path.join(real_root, target)
+    op = "modify" if os.path.isfile(target_abs) else "create"
+    preview = tool_runtime.create_edit_preview(
+        workspace_root=real_root,
+        file_path_rel=target,
+        proposed_content=doc_content,
+        operation=op,
+    )
+    if "error" in preview:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                preview["error"],
+                error={"code": "PREVIEW_ERROR", "detail": preview["error"]},
+            ),
+        )
+
+    payload = dict(preview)
+    payload["previewId"] = preview["id"]
+    payload["target"] = target
+    return get_envelope(
+        True,
+        f"Documentation preview generated for {target}",
+        payload,
+    )
 
 
 @app.post("/git/commit")

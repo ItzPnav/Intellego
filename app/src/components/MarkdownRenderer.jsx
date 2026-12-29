@@ -62,7 +62,7 @@ export default function MarkdownRenderer({ content }) {
         if (part.startsWith('```') && part.endsWith('```')) {
           const firstLineBreak = part.indexOf('\n');
           let lang = 'code';
-          let code = '';
+          let code;
           if (firstLineBreak !== -1) {
             lang = part.slice(3, firstLineBreak).trim() || 'code';
             code = part.slice(firstLineBreak + 1, -3);

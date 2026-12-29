@@ -6,10 +6,10 @@ import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from tree_sitter import Language, Node, Parser, Query, QueryCursor  # noqa: F401
 import tree_sitter_javascript
 import tree_sitter_python
 import tree_sitter_typescript
+from tree_sitter import Language, Node, Parser, Query, QueryCursor  # noqa: F401
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
@@ -22,6 +22,7 @@ IGNORED_DIRS: Set[str] = {
     "venv",
     "env",
     "dist",
+    "release",
     "build",
     "out",
     ".next",

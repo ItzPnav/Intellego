@@ -16,6 +16,7 @@ _IGNORED_DIRS: Set[str] = {
     "venv",
     "env",
     "dist",
+    "release",
     "build",
     "out",
     ".next",
@@ -175,8 +176,8 @@ def create_edit_preview(
             if anchor is not None and str(anchor).strip():
                 anchor_str = str(anchor).strip()
                 insert_idx = None
-                for i, l in enumerate(orig_lines):
-                    if anchor_str in l:
+                for i, orig_line in enumerate(orig_lines):
+                    if anchor_str in orig_line:
                         insert_idx = i + 1  # insert immediately after anchor line
                         break
                 if insert_idx is not None:
