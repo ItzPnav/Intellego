@@ -1,6 +1,25 @@
 import React from 'react';
 
 /**
+ * Validates markdown link URLs so unsafe schemes (javascript:, data:, vbscript:,
+ * control-char obfuscation, protocol-relative //) are never rendered into href.
+ */
+function sanitizeLinkUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  let cleaned = '';
+  for (let i = 0; i < rawUrl.length; i += 1) {
+    const code = rawUrl.charCodeAt(i);
+    if (code > 31 && code !== 127) cleaned += rawUrl[i];
+  }
+  cleaned = cleaned.trim();
+  if (!cleaned || cleaned.startsWith('//')) return null;
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(cleaned);
+  if (!schemeMatch) return cleaned;
+  const scheme = schemeMatch[1].toLowerCase();
+  return scheme === 'http' || scheme === 'https' || scheme === 'mailto' ? cleaned : null;
+}
+
+/**
  * Parses inline markdown: bold, italic, code, links.
  */
 function parseInline(text) {
@@ -18,11 +37,16 @@ function parseInline(text) {
     if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
       const label = token.slice(1, token.indexOf(']('));
       const url = token.slice(token.indexOf('](') + 2, -1);
-      tokens.push(
-        <a key={match.index} href={url} className="ai-markdown-link" target="_blank" rel="noreferrer">
-          {label}
-        </a>
-      );
+      const safeUrl = sanitizeLinkUrl(url);
+      if (safeUrl) {
+        tokens.push(
+          <a key={match.index} href={safeUrl} className="ai-markdown-link" target="_blank" rel="noreferrer">
+            {label}
+          </a>
+        );
+      } else {
+        tokens.push(label);
+      }
     } else if (token.startsWith('**') && token.endsWith('**')) {
       tokens.push(<strong key={match.index}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith('*') && token.endsWith('*')) {

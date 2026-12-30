@@ -592,7 +592,7 @@
 
 .send-btn-static.active {
   background-color: var(--color-accent);
-  color: #ffffff;
+  color: var(--color-on-accent);
 }
 
 .send-btn-static.active:hover {
@@ -1094,7 +1094,7 @@
 
 .chat-send-btn.active {
   background-color: var(--color-accent);
-  color: #ffffff;
+  color: var(--color-on-accent);
 }
 
 .chat-send-btn.active:hover {
@@ -1294,7 +1294,7 @@
 /* Error Card */
 .error-card {
   background-color: var(--color-surface);
-  border: 1px solid #7c2d12;
+  border: 1px solid var(--color-warning-border);
   border-radius: var(--radius-md);
   padding: 16px 20px;
   display: flex;
@@ -1306,7 +1306,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  color: #ea580c;
+  color: var(--color-warning-deep);
   font-weight: 600;
   font-size: 13px;
 }
@@ -1324,14 +1324,14 @@
 /* Success Card */
 .success-card {
   background-color: var(--color-surface);
-  border: 1px solid #14532d;
+  border: 1px solid var(--color-success-border);
   border-radius: var(--radius-md);
   padding: 12px 16px;
   display: flex;
   align-items: center;
   gap: 10px;
   font-size: 13px;
-  color: #22c55e;
+  color: var(--color-success);
 }
 
 /* Workspace Details Grid */
@@ -1367,7 +1367,7 @@
 
 .badge-status.ready {
   background-color: rgba(34, 197, 94, 0.12);
-  color: #22c55e;
+  color: var(--color-success);
   border: 1px solid rgba(34, 197, 94, 0.25);
   font-size: 11px;
   font-weight: 600;
@@ -1559,22 +1559,22 @@
 
 .git-badge.modified {
   background-color: rgba(234, 179, 8, 0.15);
-  color: #eab308;
+  color: var(--color-warning);
 }
 
 .git-badge.added {
   background-color: rgba(34, 197, 94, 0.15);
-  color: #22c55e;
+  color: var(--color-success);
 }
 
 .git-badge.deleted {
   background-color: rgba(239, 68, 68, 0.15);
-  color: #ef4444;
+  color: var(--color-danger);
 }
 
 .git-badge.untracked {
   background-color: rgba(148, 163, 184, 0.15);
-  color: #94a3b8;
+  color: var(--color-neutral-dim);
 }
 
 .view-diff-link {
@@ -1600,7 +1600,7 @@
   text-align: center;
   padding: 40px 20px;
   gap: 10px;
-  color: #22c55e;
+  color: var(--color-success);
 }
 
 .git-clean-state p {
@@ -2096,7 +2096,7 @@
 
 .status-pill-ok {
   background-color: rgba(34, 197, 94, 0.12);
-  color: #22c55e;
+  color: var(--color-success);
   border: 1px solid rgba(34, 197, 94, 0.25);
   padding: 2px 8px;
   border-radius: var(--radius-sm);
@@ -2105,7 +2105,7 @@
 
 .status-pill-warn {
   background-color: rgba(234, 179, 8, 0.12);
-  color: #eab308;
+  color: var(--color-warning);
   border: 1px solid rgba(234, 179, 8, 0.25);
   padding: 2px 8px;
   border-radius: var(--radius-sm);
@@ -2229,8 +2229,8 @@
 .new-project-pill-btn {
   cursor: pointer;
   border: none;
-  background-color: #ffffff;
-  color: #111111;
+  background-color: var(--color-inverse-bg);
+  color: var(--color-inverse-text);
   font-family: var(--font-body);
   font-size: 13px;
   font-weight: 600;
@@ -2244,7 +2244,7 @@
 }
 
 .new-project-pill-btn:hover:not(:disabled) {
-  background-color: #e5e5e5;
+  background-color: var(--color-inverse-hover);
 }
 
 .new-project-pill-btn:active:not(:disabled) {
@@ -2342,7 +2342,7 @@
 }
 
 .project-remove-btn:hover {
-  color: #ff6b6b;
+  color: var(--color-danger-soft);
   background-color: rgba(255, 107, 107, 0.12);
 }
 
@@ -2581,8 +2581,8 @@
 
 .modal-submit-btn {
   padding: 8px 20px;
-  color: #111111;
-  background-color: #ffffff;
+  color: var(--color-inverse-text);
+  background-color: var(--color-inverse-bg);
   border: none;
   font-size: 13px;
   font-weight: 600;
@@ -2592,7 +2592,7 @@
 }
 
 .modal-submit-btn:hover:not(:disabled) {
-  background-color: #e5e5e5;
+  background-color: var(--color-inverse-hover);
 }
 
 .modal-submit-btn:disabled {
@@ -2939,7 +2939,7 @@
   position: fixed;
   z-index: 1000;
   width: 190px;
-  background-color: #212121;
+  background-color: var(--color-surface);
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
@@ -2970,7 +2970,7 @@
 }
 
 .context-menu-item.item-danger {
-  color: #ef4444;
+  color: var(--color-danger);
 }
 
 .context-menu-item.item-danger:hover {
@@ -3004,7 +3004,7 @@
   top: -6px;
   margin-left: 6px;
   width: 250px;
-  background-color: #212121;
+  background-color: var(--color-surface);
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
@@ -3062,7 +3062,7 @@
 }
 
 .flyout-project-row.active {
-  color: #60a5fa;
+  color: var(--color-info);
   font-weight: 500;
 }
 
@@ -3100,7 +3100,7 @@
 .delete-chat-modal {
   width: 100%;
   max-width: 410px;
-  background-color: #212121;
+  background-color: var(--color-surface);
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);
   box-shadow: 0 24px 48px rgba(0, 0, 0, 0.65);
@@ -3149,8 +3149,8 @@
 .delete-confirm-btn {
   padding: 7px 18px;
   border-radius: var(--radius-sm);
-  background-color: #dc2626;
-  color: #ffffff;
+  background-color: var(--color-danger-bg);
+  color: var(--color-on-accent);
   border: none;
   font-size: 13px;
   font-weight: 600;
@@ -3159,7 +3159,7 @@
 }
 
 .delete-confirm-btn:hover {
-  background-color: #b91c1c;
+  background-color: var(--color-danger-bg-hover);
 }
 
 /* ==========================================================================
@@ -3217,4 +3217,163 @@
   .projects-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==========================================================================
+   Wave 4 System A Utility & Studio Classes (Zero inline styles / zero hex)
+   ========================================================================== */
+.skills-quick-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 780px;
+  margin: 0 auto 8px;
+  padding: 0 4px;
+}
+
+.quality-chip-btn {
+  cursor: pointer;
+}
+
+.quality-chip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.error-boundary-screen {
+  padding: 40px;
+  color: var(--color-text);
+  background-color: var(--color-bg);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-body);
+}
+
+.error-boundary-title {
+  font-family: var(--font-display);
+  font-size: 28px;
+  margin-bottom: 12px;
+  color: var(--color-accent);
+}
+
+.error-boundary-desc {
+  color: var(--color-text-dim);
+  font-size: 14px;
+  margin-bottom: 20px;
+  max-width: 500px;
+  text-align: center;
+}
+
+.engine-failed-banner {
+  margin: 12px 20px 0;
+  flex-shrink: 0;
+}
+
+.engine-failed-header {
+  justify-content: space-between;
+}
+
+.engine-failed-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.studio-tabs {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.studio-heading-sm {
+  margin-bottom: 8px;
+}
+
+.studio-heading-md {
+  margin-bottom: 10px;
+}
+
+.studio-heading-lg {
+  margin-bottom: 12px;
+}
+
+.studio-grid-gap {
+  margin-bottom: 16px;
+}
+
+.studio-block-sm {
+  margin-top: 12px;
+}
+
+.studio-block-lg {
+  margin-top: 22px;
+}
+
+.studio-mt-sm {
+  margin-top: 8px;
+}
+
+.studio-mt-md {
+  margin-top: 10px;
+}
+
+.studio-mb-sm {
+  margin-bottom: 8px;
+}
+
+.studio-mb-md {
+  margin-bottom: 10px;
+}
+
+.studio-mb-lg {
+  margin-bottom: 18px;
+}
+
+.studio-row-gap-sm {
+  margin-bottom: 8px;
+}
+
+.studio-row-gap-md {
+  margin-bottom: 10px;
+}
+
+.studio-row-plugin-actions {
+  margin-top: 8px;
+  margin-bottom: 14px;
+}
+
+.studio-row-wrap {
+  flex-wrap: wrap;
+}
+
+.studio-finding-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.studio-finding-note {
+  margin: 0;
+}
+
+.studio-test-output {
+  margin-top: 10px;
+  max-height: 180px;
+  overflow: auto;
+  background-color: var(--color-surface-2);
+  border: 1px solid var(--color-border-light);
+  padding: 10px;
+  border-radius: var(--radius-sm);
+}
+
+.settings-provider-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border-light);
+}
+
+.settings-save-banner {
+  color: var(--color-text);
 }

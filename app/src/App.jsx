@@ -7,6 +7,7 @@ import WorkspacePanel from './components/WorkspacePanel';
 import ProjectDetailView from './components/ProjectDetailView';
 import CreateProjectModal from './components/CreateProjectModal';
 import GitPanel from './components/GitPanel';
+import EngineeringPanel from './components/EngineeringPanel';
 import SettingsModal from './components/SettingsModal';
 import DocSurfaceContainer from './components/doc-surface/DocSurfaceContainer';
 import {
@@ -41,34 +42,17 @@ class ErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div style={{
-          padding: '40px',
-          color: 'var(--color-text)',
-          backgroundColor: 'var(--color-bg)',
-          height: '100%',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          fontFamily: 'var(--font-body)'
-        }}>
-          <h2 style={{ fontFamily: "var(--font-display)", fontSize: '28px', marginBottom: '12px', color: 'var(--color-accent)' }}>
+        <div className="error-boundary-screen">
+          <h2 className="error-boundary-title">
             Something went wrong
           </h2>
-          <p style={{ color: 'var(--color-text-dim)', fontSize: '14px', marginBottom: '20px', maxWidth: '500px', textAlign: 'center' }}>
+          <p className="error-boundary-desc">
             {this.state.error?.message || 'An unexpected rendering error occurred.'}
           </p>
           <button
             type="button"
+            className="action-btn secondary"
             onClick={() => this.setState({ hasError: false, error: null })}
-            style={{
-              padding: '8px 18px',
-              backgroundColor: 'var(--color-surface-2)',
-              color: 'var(--color-text)',
-              border: '1px solid var(--color-border-light)',
-              borderRadius: 'var(--radius-sm)',
-              cursor: 'pointer'
-            }}
           >
             Reload View
           </button>
@@ -590,12 +574,11 @@ export default function App() {
 
             {engineStatus.status === 'failed' && (
               <div
-                className="error-card"
+                className="error-card engine-failed-banner"
                 role="alert"
-                style={{ margin: '12px 20px 0', flexShrink: 0 }}
               >
-                <div className="error-card-header" style={{ justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div className="error-card-header engine-failed-header">
+                  <div className="engine-failed-title">
                     <svg
                       width="16"
                       height="16"
@@ -663,6 +646,12 @@ export default function App() {
               />
             ) : currentView === 'git' ? (
               <GitPanel
+                activeWorkspace={activeWorkspace}
+                setCurrentView={setCurrentView}
+                onToast={showToast}
+              />
+            ) : currentView === 'studio' ? (
+              <EngineeringPanel
                 activeWorkspace={activeWorkspace}
                 setCurrentView={setCurrentView}
                 onToast={showToast}

@@ -36,14 +36,42 @@ function createRuntimeInfo(host, port, status = 'fallback', error = null) {
   };
 }
 
+function resolveLoopbackUrlOverride() {
+  const winOverride = typeof window !== 'undefined' ? window.__INTELLEGO_ENGINE_URL__ : null;
+  let envOverride;
+  try {
+    envOverride = import.meta?.env?.VITE_ENGINE_URL || null;
+  } catch {
+    envOverride = null;
+  }
+  const raw = (winOverride || envOverride || '').toString().trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      return null;
+    }
+    const hostname = parsed.hostname === 'localhost' ? '127.0.0.1' : parsed.hostname;
+    if (hostname !== '127.0.0.1') {
+      return null;
+    }
+    const port = parsed.port ? Number(parsed.port) : ENGINE_PORT;
+    return createRuntimeInfo('127.0.0.1', port, 'configured', null);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolves live loopback engine configuration from Electron preload when running
- * inside the desktop shell, falling back to 127.0.0.1:8000 in browser/Node tests.
+ * inside the desktop shell, then window.__INTELLEGO_ENGINE_URL__ / VITE_ENGINE_URL
+ * (strictly loopback 127.0.0.1), falling back to 127.0.0.1:8000 in browser/Node tests.
  */
 export async function getEngineRuntimeInfo() {
   const getConfig = typeof window !== 'undefined' ? window.electronAPI?.getEngineConfig : null;
   if (typeof getConfig !== 'function') {
-    cachedRuntimeInfo = createRuntimeInfo(ENGINE_HOST, ENGINE_PORT, 'fallback', null);
+    const override = resolveLoopbackUrlOverride();
+    cachedRuntimeInfo = override || createRuntimeInfo(ENGINE_HOST, ENGINE_PORT, 'fallback', null);
     return { ...cachedRuntimeInfo };
   }
 
@@ -219,6 +247,7 @@ function processStreamChunk(chunk, currentFullText, onPreviews) {
 export async function streamChatMessage({
   message,
   sessionId,
+  agentMode,
   onThinking,
   onStage,
   onToken,
@@ -257,11 +286,14 @@ export async function streamChatMessage({
       ws.onopen = () => {
         connected = true;
         clearTimeout(connectionTimer);
-        const payload = JSON.stringify({
+        const payloadObj = {
           message,
           sessionId: sessionId || null
-        });
-        ws.send(payload);
+        };
+        if (agentMode && agentMode !== 'core') {
+          payloadObj.agentMode = agentMode;
+        }
+        ws.send(JSON.stringify(payloadObj));
       };
 
       ws.onmessage = (event) => {
@@ -343,7 +375,8 @@ export async function streamChatMessage({
         },
         body: JSON.stringify({
           message,
-          sessionId: sessionId || null
+          sessionId: sessionId || null,
+          ...(agentMode && agentMode !== 'core' ? { agentMode } : {})
         })
       });
     } catch (networkErr) {

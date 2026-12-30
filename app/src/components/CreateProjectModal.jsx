@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { selectDirectoryNative } from '../services/workspaceService';
 
 export default function CreateProjectModal({ isOpen, onClose, onCreateProject }) {

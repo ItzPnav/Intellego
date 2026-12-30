@@ -107,3 +107,43 @@ This document acts as a persistent record of decisions made during the architect
 *   **Rationale:** Prevents regression of code hygiene without introducing speculative churn across untouched files, and guarantees partial hunk edits still obey the exact `edit/preview` → `edit/apply` approval contract with zero silent writes.
 *   **Date:** 2026-12-29
 *   **Revisit Date:** Tighten `no-unused-vars` to error when frontend components are next refactored.
+
+---
+
+## 14. Full V2 & V3 Scope Approved with Multi-Provider Adapter & Preview-Gated Generators
+*   **Decision:** Expand Intellego beyond V1's sole-Nemotron constraint to include the full V2 (8/8) and V3 (6/6) roadmap (`engine/v2_v3.py`, `EngineeringPanel.jsx`, `extensions/`), including a multi-provider LLM adapter (Nemotron default; OpenAI, Anthropic, Google, Ollama, local), while keeping ALL file-writing actions (`testing/generate`, `refactor/preview`, `project/generate`, `docs/generate`, `cicd/workflow/preview`) routed strictly through `tool_runtime.create_edit_preview(...)` and enforcing HTTP `403 PATH_TRAVERSAL_DENIED` on `POST /collab/annotations`.
+*   **Rationale:** Explicitly directed by the user to complete V2+V3 while preserving local-first loopback safety (`127.0.0.1`), zero silent disk writes, and strict workspace containment.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Permanent safety boundary; revisit provider defaults as model catalogs evolve.
+
+---
+
+## 15. Zero-Hex System A CSS Tokens & Blocking `--max-warnings=0` ESLint Gate
+*   **Decision:** Migrate all 29 remaining hardcoded hex literals in `app/src/styles/app.css` and JSX components to semantic `tokens.css` variables (`--color-success`, `--color-warning`, `--color-danger`, `--color-info`, `--color-inverse-*`, `--color-on-accent`, `--color-neutral-dim`), resolve `agentRuntime.js` engine URLs with loopback-validated `window.__INTELLEGO_ENGINE_URL__` / `VITE_ENGINE_URL` fallback, and enforce `npx eslint src --max-warnings=0` as a blocking gate in `.github/workflows/ci.yml`.
+*   **Rationale:** Achieves strict `GEMINI.md §10.3` token compliance (`HEX_COUNT=0`), enables reliable browser-hosted Vite Playwright click verification (`app/e2e_exhaustive_clicks.mjs`) against dynamic loopback ports, and prevents warning drift in CI.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Permanent frontend hygiene invariant.
+
+---
+
+## 16. Wave 5 Security Hardening: SSRF Validation, Encoded Null-Byte Rejection, Audit Chain Lock & Link Sanitization
+*   **Decision:** Close all 5 real defects exposed by Wave 5 adversarial/chaos and component suites: (1) validate `POST /config` `apiBase` via `v2_v3.validate_outbound_url(..., allow_loopback_http=True)` (`400 UNSAFE_PROVIDER_URL`), (2) reject raw/percent-encoded null bytes (`\x00`/`%00`) and percent-decoded traversal paths in `tool_runtime._resolve_candidate_path`, (3) serialize `database.append_audit_log` with `threading.RLock()` to guarantee a linear SHA-256 hash chain under concurrent writes, (4) enforce strict URL scheme allowlisting (`http`/`https`/`mailto`/relative) in `MarkdownRenderer.jsx` `sanitizeLinkUrl()`, and (5) normalize punctuation-only titles to `'New chat'` in `workspaceService.generateChatTitle()`.
+*   **Rationale:** Defense-in-depth caught real concurrency, SSRF, XSS, and path-decoding edge cases; keeping fixes minimal and backed by permanent regression suites (`engine/test_security_and_chaos.py`, `app/test_components_and_physics.mjs`) blocks regressions in CI.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Permanent security invariants.
+
+---
+
+## 17. Packaged Release SHA-256 Parity & Ephemeral-Port E2E Isolation
+*   **Decision:** Verify byte-for-byte SHA-256 parity between `engine/` and `app/release/win-unpacked/resources/engine/` after every backend edit before releasing, and bind all E2E suites (`e2e_verify.mjs`, `e2e_exhaustive_clicks.mjs`, `e2e_deep_ui_matrix.mjs`, `e2e_packaged_binary.mjs`) to ephemeral loopback `127.0.0.1` ports with `PYTHONDONTWRITEBYTECODE=1` so tests never touch live user daemons (`8000`/`4173`) or pollute packaged engine directories.
+*   **Rationale:** Caught a real stale `database.py` in `win-unpacked/resources/engine/` during Wave 5 verification; guarantees the shipped Windows installer matches tested source byte-for-byte.
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Permanent release engineering contract.
+
+---
+
+## 14. V2 Multi-Agent/Refactor/SAST/Plugin Architecture & V3 Multi-Provider/Governance/Sync Design
+*   **Decision:** Expand LangGraph conditionally from `planner` through 5 V2 specialist nodes (`architect`, `debugger`, `security_auditor`, `tester`, `documenter`) when slash skills or `agentMode="full"` are invoked while keeping `planner → coder → reviewer` as the default `core` path; gate all V2 multi-file refactors, empty-repo scaffolds, test generations, advanced docs, and V3 CI/CD workflows exclusively through `tool_runtime.create_edit_preview(...)`; validate Plugin SDK manifests declaratively (blocking ReDoS nested quantifiers and built-in skill overrides); scrub all provider/SSO/sync secrets from child test-runner environments; enforce V3 RBAC, `protectedGlobs`, policy-pinned HS256 OIDC/SSO JWT verification, and SHA-256 hash-chained `audit_logs` in SQLite; and restrict sidecar & IDE companions (`extensions/`) strictly to `127.0.0.1` with SSRF blocking on outbound sync/webhook URLs.
+*   **Rationale:** Delivers the complete V2 and V3 roadmap (`FUTURE_FEATURES.md`) as deterministic, local-first, testable software without breaking any V1 contracts (`spec-v1.0.0`, 3-stage default WebSocket frames, Nemotron default provider, zero silent disk writes, `127.0.0.1` loopback binding, single SQLite engine, System A / System B CSS isolation).
+*   **Date:** 2026-12-29
+*   **Revisit Date:** Re-evaluate RS256/JWKS discovery when connecting to live external OIDC identity providers.

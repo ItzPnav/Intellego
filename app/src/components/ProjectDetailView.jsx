@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import ChatContextMenu from './ChatContextMenu';
 
 export default function ProjectDetailView({
@@ -14,7 +14,6 @@ export default function ProjectDetailView({
   onToast
 }) {
   const [promptInput, setPromptInput] = useState('');
-  const [activeTab, setActiveTab] = useState('chat'); // 'chat' | 'cowork'
   const [activeMenuChat, setActiveMenuChat] = useState(null);
   const [menuPosition, setMenuPosition] = useState({ x: 0, y: 0 });
   const [chatToDelete, setChatToDelete] = useState(null);

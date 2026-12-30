@@ -905,3 +905,125 @@ test('Approval-gated git helpers and generateDocsPreview enforce explicit gates 
     else globalThis.fetch = prevFetch;
   }
 });
+
+import {
+  updateEngineConfig,
+  getProviders,
+  getAgents,
+  getSkills,
+  runSecurityScan,
+  generateTestPreview,
+  runWorkspaceTests,
+  previewRefactor,
+  generateProjectScaffold,
+  exportTeamMemory,
+  importTeamMemory,
+  getGovernancePolicy,
+  getGovernanceAudit,
+  getAnalyticsDashboard,
+  dispatchIntegrationWebhook
+} from './src/services/workspaceService.js';
+
+import { createRequire } from 'node:module';
+const requireCjs = createRequire(import.meta.url);
+
+test('V2 & V3 service helpers enforce approval gates, advanced doc targets, agentMode WS forwarding, and System A zero-hex compliance', async () => {
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevWebSocket = globalThis.WebSocket;
+  const requests = [];
+
+  try {
+    globalThis.window = {
+      electronAPI: {
+        getEngineConfig: async () => ({ status: 'ready', host: '127.0.0.1', port: 45300 })
+      }
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      requests.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, message: 'ok', data: { ok: true } })
+      };
+    };
+
+    // 1. Unapproved mutations reject client-side before touching network
+    assert.strictEqual((await runWorkspaceTests({ runner: 'unittest', approved: false })).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await importTeamMemory({ bundle: {}, approved: false })).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await dispatchIntegrationWebhook({ provider: 'slack', webhookUrl: 'https://hooks.slack.com/x', approved: false })).error.code, 'APPROVAL_REQUIRED');
+    assert.strictEqual((await generateTestPreview('')).error.code, 'MISSING_FILE_PATH');
+    assert.strictEqual((await previewRefactor({})).error.code, 'REFACTOR_REJECTED');
+    assert.strictEqual(requests.length, 0);
+
+    // 2. Advanced V2 doc targets (API_SPEC.md, DIAGRAMS.md, MIGRATION_GUIDE.md) are accepted
+    for (const target of ['API_SPEC.md', 'DIAGRAMS.md', 'MIGRATION_GUIDE.md']) {
+      const r = await generateDocsPreview(target);
+      assert.strictEqual(r.success, true);
+    }
+    assert.strictEqual(requests.length, 3);
+
+    // 3. V2 & V3 loopback endpoints resolve dynamic port 45300 cleanly
+    await updateEngineConfig({ provider: 'anthropic', modelName: 'claude-3-5-sonnet-latest' });
+    await getProviders();
+    await getAgents();
+    await getSkills();
+    await runSecurityScan({ subpath: 'src' });
+    await generateTestPreview('calc.py');
+    await runWorkspaceTests({ runner: 'unittest', approved: true });
+    await previewRefactor({ operation: 'rename_symbol', oldName: 'A', newName: 'B' });
+    await generateProjectScaffold({ template: 'python-fastapi', projectName: 'Demo' });
+    await exportTeamMemory();
+    await getGovernancePolicy();
+    await getGovernanceAudit(15);
+    await getAnalyticsDashboard();
+
+    assert.ok(requests.every((r) => r.url.startsWith('http://127.0.0.1:45300/')));
+
+    // 4. streamChatMessage forwards agentMode='full' when explicitly selected
+    let sentWsPayload = null;
+    globalThis.WebSocket = class {
+      constructor() {
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ type: 'token', token: 'Swarm OK' }) });
+          this.onclose?.({ code: 1000 });
+        });
+      }
+      send(raw) { sentWsPayload = JSON.parse(raw); }
+      close() {}
+    };
+    await streamChatMessage({ message: '/architect map repo', sessionId: 's-v2', agentMode: 'full' });
+    assert.deepStrictEqual(sentWsPayload, {
+      message: '/architect map repo',
+      sessionId: 's-v2',
+      agentMode: 'full'
+    });
+
+    // 5. System A GEMINI.md §10.3 check: zero hardcoded hex literals in EngineeringPanel.jsx & SettingsModal.jsx
+    for (const relPath of ['./src/components/EngineeringPanel.jsx', './src/components/SettingsModal.jsx']) {
+      const src = fs.readFileSync(new URL(relPath, import.meta.url), 'utf-8');
+      const hexMatches = src.match(/#[0-9a-fA-F]{3,8}\b/g) || [];
+      assert.deepStrictEqual(hexMatches, [], `${relPath} must use CSS custom properties only, found: ${hexMatches.join(', ')}`);
+    }
+
+    // 6. VS Code IDE companion enforces strict 127.0.0.1 loopback URL resolution
+    const vscodeExt = requireCjs('../extensions/vscode/extension.js');
+    assert.strictEqual(vscodeExt.LOOPBACK_HOST, '127.0.0.1');
+    assert.strictEqual(vscodeExt.resolveBaseUrl(9123), 'http://127.0.0.1:9123');
+    assert.strictEqual(vscodeExt.resolveBaseUrl(-1), 'http://127.0.0.1:8000');
+
+    // 7. Browser __INTELLEGO_ENGINE_URL__ override honors loopback and rejects non-loopback hosts
+    globalThis.window = { __INTELLEGO_ENGINE_URL__: 'http://127.0.0.1:45399' };
+    assert.strictEqual(await getEngineBaseUrl(), 'http://127.0.0.1:45399');
+    globalThis.window = { __INTELLEGO_ENGINE_URL__: 'http://evil.example.com:9000' };
+    assert.strictEqual(await getEngineBaseUrl(), 'http://127.0.0.1:8000');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+    if (prevWebSocket === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = prevWebSocket;
+  }
+});

@@ -1,4 +1,3 @@
-import React from 'react';
 import DiffViewer from './DiffViewer';
 import GraphExplorer from './GraphExplorer';
 import '../../styles/doc-surface.css';

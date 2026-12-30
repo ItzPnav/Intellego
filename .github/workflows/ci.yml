@@ -35,13 +35,8 @@ jobs:
       - name: Lint Python engine (Ruff)
         run: ruff check engine/
 
-      - name: Run Python engine unit tests
-        shell: bash
-        run: |
-          python -m unittest engine/test_suite.py
-          if [ -f engine/test_benchmarks.py ]; then
-            python -m unittest engine/test_benchmarks.py
-          fi
+      - name: Run Python engine unit, benchmark, and security tests
+        run: python -m unittest engine/test_suite.py engine/test_benchmarks.py engine/test_security_and_chaos.py
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -55,10 +50,11 @@ jobs:
 
       - name: Lint app renderer (ESLint)
         working-directory: app
-        run: npx eslint src
+        run: npx eslint src --max-warnings=0
 
       - name: Run Node unit tests
-        run: npm --prefix app test
+        working-directory: app
+        run: node --test test_services.js test_components_and_physics.mjs
 
       - name: Build Vite renderer
         run: npm --prefix app run build

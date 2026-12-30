@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import MarkdownRenderer from './MarkdownRenderer';
 
 export default function MessageItem({ message, onToast, onRetry }) {

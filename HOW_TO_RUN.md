@@ -57,21 +57,33 @@ If you want to run the backend manually on port `8000` while debugging in Vite:
 ## Running Automated Verification Suites
 
 ```powershell
-# 1. Backend unit & integration tests (38 tests) + benchmarks (3 tests)
-.\engine\.venv\Scripts\python.exe -m unittest engine/test_suite.py engine/test_benchmarks.py
+# 1. Backend unit (47), benchmarks (3), and security/chaos (28) tests — 78 total
+.\engine\.venv\Scripts\python.exe -m unittest engine/test_suite.py engine/test_benchmarks.py engine/test_security_and_chaos.py
 
-# 2. Backend & frontend lint checks (both blocking in CI)
+# 2. Backend & frontend lint checks (both strictly blocking in CI)
 .\engine\.venv\Scripts\ruff.exe check engine/
-Push-Location app; node node_modules/eslint/bin/eslint.js src --quiet; Pop-Location
+Push-Location app; node node_modules/eslint/bin/eslint.js src --max-warnings=0; Pop-Location
 
-# 3. Frontend service unit tests (17 tests)
+# 3. Frontend unit suites (test_services.js + test_components_and_physics.mjs — 44 total)
 npm --prefix app test
 
 # 4. Production Vite bundle build
 npm --prefix app run build
 
-# 5. Full Playwright + Electron End-to-End (E2E) verification
+# 5. Electron E2E verification
 npm --prefix app run e2e
+
+# 6. Exhaustive Chromium + Electron click verification (143 clicks, 19 assertions)
+npm --prefix app run e2e:clicks
+
+# 7. Deep UI matrix E2E (150 clicks, 12 keys, 64 assertions — 226 total)
+npm --prefix app run e2e:deep
+
+# 8. Packaged Windows binary E2E (real app/release/win-unpacked/Intellego.exe; 35 clicks, 22 assertions)
+npm --prefix app run e2e:packaged
+
+# Or run all frontend + E2E suites sequentially
+npm --prefix app run test:all
 ```
 
 ---
@@ -86,4 +98,4 @@ npm --prefix app run pack
 npm --prefix app run dist:win
 ```
 
-`app/electron-builder.yml` targets Windows (`nsis`), macOS (`dmg`), and Linux (`AppImage`) and copies `engine/` into `resources/engine/` while excluding `.venv`, `__pycache__`, `.env*`, `.intellego`, `test_*.py`, `test_preview_demo.txt`, `*.pyc`, `*.pyo`, `.pytest_cache`, and `.ruff_cache`. Auto-updates (`electron-updater`) are opt-in only (`autoDownload = false`, checked only when packaged and a feed is configured).
+`app/electron-builder.yml` targets Windows (`nsis`), macOS (`dmg`), and Linux (`AppImage`) and copies `engine/` into `resources/engine/` (9 clean runtime files including `v2_v3.py`) while excluding `.venv`, `__pycache__`, `.env*`, `.intellego`, `test_*.py`, `test_preview_demo.txt`, `*.pyc`, `*.pyo`, `.pytest_cache`, and `.ruff_cache`. Auto-updates (`electron-updater`) are opt-in only (`autoDownload = false`, checked only when packaged and a feed is configured). IDE companion extensions live in `extensions/` (`vscode/`, `jetbrains/`, `neovim/`).

@@ -1,0 +1,43 @@
+{
+  "name": "intellego-vscode-companion",
+  "displayName": "Intellego Companion",
+  "description": "Local-first loopback (127.0.0.1) VS Code companion for Intellego Semantic Knowledge Graph and Security Auditor.",
+  "version": "0.2.0",
+  "publisher": "intellego",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other", "Linters"],
+  "activationEvents": [
+    "onCommand:intellego.lookupSymbol",
+    "onCommand:intellego.securityScan",
+    "onCommand:intellego.explainFile"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "intellego.lookupSymbol",
+        "title": "Intellego: Inspect Symbol in Knowledge Graph"
+      },
+      {
+        "command": "intellego.securityScan",
+        "title": "Intellego: Run Workspace Security Audit"
+      },
+      {
+        "command": "intellego.explainFile",
+        "title": "Intellego: Explain Active File Architecture"
+      }
+    ],
+    "configuration": {
+      "title": "Intellego Companion",
+      "properties": {
+        "intellego.sidecarPort": {
+          "type": "number",
+          "default": 8000,
+          "description": "Loopback port (127.0.0.1) of the active Intellego desktop sidecar."
+        }
+      }
+    }
+  }
+}

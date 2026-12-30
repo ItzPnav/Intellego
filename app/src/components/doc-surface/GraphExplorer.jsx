@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   triggerWorkspaceIndex,
   getWorkspaceSymbols,
@@ -1354,7 +1354,7 @@ export default function GraphExplorer({ onToast, activeWorkspace }) {
     }
   };
 
-  const handlePointerUp = (e) => {
+  const handlePointerUp = (_e) => {
     const drag = dragRef.current;
     if (drag.mode === 'none') return;
 

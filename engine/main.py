@@ -4,6 +4,7 @@ import math
 import os
 import posixpath
 import re
+import sqlite3
 import subprocess
 import threading
 import uuid
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import httpx
 import uvicorn
 from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -23,6 +25,7 @@ import context_engine
 import database as db
 import scanner
 import tool_runtime
+import v2_v3
 
 SPEC_VERSION = db.SPEC_VERSION
 
@@ -204,6 +207,7 @@ class OpenWorkspaceRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     sessionId: Optional[str] = None
+    agentMode: Optional[str] = "core"
 
 
 class ClearSessionRequest(BaseModel):
@@ -291,9 +295,115 @@ class DocsGenerateRequest(BaseModel):
 
 
 class UpdateConfigRequest(BaseModel):
+    provider: Optional[str] = None
     modelName: Optional[str] = None
     apiBase: Optional[str] = None
     apiKey: Optional[str] = None
+
+
+class SecurityScanRequest(BaseModel):
+    subpath: Optional[str] = None
+    maxFindings: int = 200
+
+
+class TestGenerateRequest(BaseModel):
+    targetFile: str
+
+
+class TestRunRequest(BaseModel):
+    runner: str = "unittest"
+    target: Optional[str] = None
+    approved: bool = False
+
+
+class RefactorPreviewRequest(BaseModel):
+    operation: str
+    oldName: Optional[str] = None
+    newName: Optional[str] = None
+    sourceFile: Optional[str] = None
+    targetFile: Optional[str] = None
+    symbolName: Optional[str] = None
+
+
+class PluginRegisterRequest(BaseModel):
+    manifest: Dict[str, Any]
+
+
+class ProjectGenerateRequest(BaseModel):
+    template: str = "python-fastapi"
+    projectName: Optional[str] = None
+    description: Optional[str] = None
+
+
+class TeamMemoryImportRequest(BaseModel):
+    bundle: Dict[str, Any]
+    strategy: str = "last_write_wins"
+    signingSecret: Optional[str] = None
+    approved: bool = False
+
+
+class TeamMemoryRemoteSyncRequest(BaseModel):
+    endpointUrl: str
+    strategy: str = "last_write_wins"
+    signingSecret: Optional[str] = None
+    authToken: Optional[str] = None
+    approved: bool = False
+
+
+class GovernancePolicyUpdateRequest(BaseModel):
+    activeRole: str = "admin"
+    activeActor: str = "local-owner"
+    protectedGlobs: List[str] = []
+    requireReview: bool = True
+    ssoIssuer: Optional[str] = None
+    ssoAudience: Optional[str] = None
+
+
+class SsoVerifyRequest(BaseModel):
+    token: str
+    secret: Optional[str] = None
+    expectedIssuer: Optional[str] = None
+    expectedAudience: Optional[str] = None
+    activateSeat: bool = True
+
+
+class IdeContextRequest(BaseModel):
+    filePath: str
+    symbolName: Optional[str] = None
+    line: Optional[int] = None
+
+
+class IntegrationPayloadRequest(BaseModel):
+    provider: str
+    title: str
+    summary: str
+    projectKey: str = "INT"
+    severity: str = "medium"
+    includeSecurityFindings: bool = False
+
+
+class IntegrationDispatchRequest(BaseModel):
+    provider: str
+    webhookUrl: str
+    title: str
+    summary: str
+    projectKey: str = "INT"
+    severity: str = "medium"
+    authToken: Optional[str] = None
+    approved: bool = False
+
+
+class CollabAnnotationCreateRequest(BaseModel):
+    author: str = "Engineer"
+    targetPath: str
+    content: str
+    line: Optional[int] = None
+    previewId: Optional[str] = None
+
+
+class CollabAnnotationResolveRequest(BaseModel):
+    annotationId: str
+    resolved: bool = True
 
 
 class GraphNodePosition(BaseModel):
@@ -338,6 +448,58 @@ def ensure_active_workspace() -> Optional[Dict[str, Any]]:
             },
         )
     return None
+
+
+def _enforce_workspace_governance(
+    permission: str, target_path: Optional[str] = None
+) -> Optional[JSONResponse]:
+    ws_id = active_workspace.get("id")
+    db_path = active_workspace.get("db_path")
+    if not ws_id or not db_path or not os.path.isfile(db_path):
+        return None
+    conn = None
+    try:
+        conn = db.get_connection(db_path)
+        allowed, code, detail = v2_v3.check_governance_permission(
+            conn, ws_id, permission, target_path=target_path
+        )
+        if not allowed:
+            return JSONResponse(
+                status_code=403,
+                content=get_envelope(
+                    False,
+                    detail or "Action blocked by workspace governance policy",
+                    error={"code": code or "GOVERNANCE_DENIED", "detail": detail or "Denied"},
+                ),
+            )
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+
+def _record_workspace_audit(action: str, target: str, detail: str = "") -> None:
+    ws_id = active_workspace.get("id")
+    db_path = active_workspace.get("db_path")
+    if not ws_id or not db_path or not os.path.isfile(db_path):
+        return
+    conn = None
+    try:
+        conn = db.get_connection(db_path)
+        db.append_audit_log(conn, ws_id, action=action, target=target, detail=detail)
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 @app.get("/health")
@@ -566,6 +728,7 @@ async def websocket_chat_stream(websocket: WebSocket):
             return
 
         message = str(data.get("message", ""))
+        agent_mode = str(data.get("agentMode") or "core")
         session_id = data.get("sessionId") or active_session_id or str(uuid.uuid4())
         active_session_id = session_id
 
@@ -596,7 +759,12 @@ async def websocket_chat_stream(websocket: WebSocket):
         full_clean_text = ""
         proposed_changes: List[Dict[str, str]] = []
         async for event in agent.stream_agent_run(
-            messages, context_bundle, root_path=root_path
+            messages,
+            context_bundle,
+            root_path=root_path,
+            agent_mode=agent_mode,
+            db_path=db_path,
+            workspace_id=ws_id,
         ):
             ev_type = event.get("type")
             if ev_type == "meta":
@@ -727,7 +895,12 @@ async def chat_stream(req: ChatRequest):
         proposed_changes: List[Dict[str, str]] = []
         try:
             async for event in agent.stream_agent_run(
-                messages, context_bundle, root_path=root_path
+                messages,
+                context_bundle,
+                root_path=root_path,
+                agent_mode=req.agentMode or "core",
+                db_path=db_path,
+                workspace_id=ws_id,
             ):
                 ev_type = event.get("type")
                 if ev_type == "token":
@@ -956,8 +1129,23 @@ def apply_edit(
             },
         )
 
+    pending_info = tool_runtime.pending_previews.get(pid.strip())
+    preview_rel_path = (
+        (pending_info.get("preview_data") or {}).get("filePath")
+        if isinstance(pending_info, dict)
+        else None
+    )
+    gov_err = _enforce_workspace_governance("apply", target_path=preview_rel_path)
+    if gov_err is not None:
+        return gov_err
+
     result = tool_runtime.apply_edit(pid.strip())
     if result.get("success"):
+        _record_workspace_audit(
+            "edit_apply",
+            preview_rel_path or pid.strip(),
+            f"Applied preview {pid.strip()}",
+        )
         return get_envelope(
             True, result["message"], {"applied": True, "previewId": pid.strip()}
         )
@@ -1391,7 +1579,13 @@ def git_blame(path: Optional[str] = None):
 
 _BRANCH_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\\`'\";&|<>()!\x00-\x1f\x7f]")
 _STASH_REF_RE = re.compile(r"^stash@\{\d+\}$")
-_ALLOWED_DOC_TARGETS: Set[str] = {"README.md", "ARCHITECTURE.md"}
+_ALLOWED_DOC_TARGETS: Set[str] = {
+    "README.md",
+    "ARCHITECTURE.md",
+    "API_SPEC.md",
+    "DIAGRAMS.md",
+    "MIGRATION_GUIDE.md",
+}
 
 
 def _require_approval(approved: bool, action: str) -> Optional[JSONResponse]:
@@ -1445,6 +1639,9 @@ def git_branch_create(req: GitBranchCreateRequest):
     gate_err = _require_approval(req.approved, "create a git branch")
     if gate_err is not None:
         return gate_err
+    gov_err = _enforce_workspace_governance("git_mutate", target_path=".git")
+    if gov_err is not None:
+        return gov_err
 
     real_root = os.path.realpath(active_workspace["rootPath"])
     try:
@@ -1510,6 +1707,9 @@ def git_checkout(req: GitCheckoutRequest):
     gate_err = _require_approval(req.approved, "checkout a git branch")
     if gate_err is not None:
         return gate_err
+    gov_err = _enforce_workspace_governance("git_mutate", target_path=".git")
+    if gov_err is not None:
+        return gov_err
 
     real_root = os.path.realpath(active_workspace["rootPath"])
     try:
@@ -1656,6 +1856,9 @@ def git_stash_push(req: GitStashRequest):
     gate_err = _require_approval(req.approved, "stash working tree changes")
     if gate_err is not None:
         return gate_err
+    gov_err = _enforce_workspace_governance("git_mutate", target_path=".git")
+    if gov_err is not None:
+        return gov_err
 
     real_root = os.path.realpath(active_workspace["rootPath"])
     try:
@@ -1727,6 +1930,9 @@ def git_stash_pop(req: GitStashPopRequest):
     gate_err = _require_approval(req.approved, "pop a git stash")
     if gate_err is not None:
         return gate_err
+    gov_err = _enforce_workspace_governance("git_mutate", target_path=".git")
+    if gov_err is not None:
+        return gov_err
 
     real_root = os.path.realpath(active_workspace["rootPath"])
     try:
@@ -1934,7 +2140,11 @@ def generate_docs_preview(req: DocsGenerateRequest):
                 "Invalid documentation target",
                 error={
                     "code": "INVALID_DOC_TARGET",
-                    "detail": "target must be 'README.md' or 'ARCHITECTURE.md'.",
+                    "detail": (
+                        "target must be one of: "
+                        + ", ".join(sorted(_ALLOWED_DOC_TARGETS))
+                        + "."
+                    ),
                 },
             ),
         )
@@ -1994,9 +2204,14 @@ def generate_docs_preview(req: DocsGenerateRequest):
     except Exception:
         pass
 
-    doc_content = _build_generated_doc(
-        target, real_root, symbols, file_hashes, branch_name, recent_commits
-    )
+    if target in ("API_SPEC.md", "DIAGRAMS.md", "MIGRATION_GUIDE.md"):
+        doc_content = v2_v3.build_advanced_documentation(
+            target, real_root, symbols, file_hashes, branch_name, recent_commits
+        )
+    else:
+        doc_content = _build_generated_doc(
+            target, real_root, symbols, file_hashes, branch_name, recent_commits
+        )
     target_abs = os.path.join(real_root, target)
     op = "modify" if os.path.isfile(target_abs) else "create"
     preview = tool_runtime.create_edit_preview(
@@ -2030,6 +2245,9 @@ def git_commit(req: CommitRequest):
     ws_err = ensure_active_workspace()
     if ws_err:
         return ws_err
+    gov_err = _enforce_workspace_governance("git_mutate", target_path=".git")
+    if gov_err is not None:
+        return gov_err
 
     if not req.message or not req.message.strip():
         return get_envelope(
@@ -2091,6 +2309,11 @@ def git_commit(req: CommitRequest):
                 False, err_msg, error={"code": err_code, "detail": err_detail}
             )
 
+        _record_workspace_audit(
+            "git_commit",
+            "HEAD",
+            req.message.strip(),
+        )
         return get_envelope(
             True,
             "Changes committed successfully",
@@ -2525,10 +2748,21 @@ def _resolve_port(request: Optional[Request] = None) -> int:
 
 
 def _build_safe_config_data(request: Optional[Request] = None) -> Dict[str, Any]:
+    active_pid = v2_v3.normalize_provider_id(agent.ACTIVE_PROVIDER)
+    providers = v2_v3.get_provider_catalog(
+        active_provider=active_pid,
+        active_model=agent.MODEL_NAME,
+        active_api_base=agent.API_URL,
+        nemotron_key=agent.NEMOTRON_API_KEY,
+    )
     return {
+        "provider": active_pid,
         "modelName": agent.MODEL_NAME,
         "apiBase": agent.API_URL,
-        "hasApiKey": bool(agent._get_effective_api_key()),
+        "hasApiKey": bool(agent._get_effective_api_key(active_pid)) or not bool(
+            v2_v3.PROVIDER_SPECS[active_pid]["requiresKey"]
+        ),
+        "providers": providers,
         "host": "127.0.0.1",
         "port": _resolve_port(request),
         "specVersion": SPEC_VERSION,
@@ -2542,19 +2776,1082 @@ def get_config(request: Request):
 
 @app.post("/config")
 def update_config(req: UpdateConfigRequest, request: Request):
-    if req.modelName:
-        agent.MODEL_NAME = req.modelName
+    target_pid = v2_v3.normalize_provider_id(agent.ACTIVE_PROVIDER)
+    if req.provider is not None:
+        try:
+            target_pid = v2_v3.normalize_provider_id(req.provider)
+        except ValueError as e:
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    str(e),
+                    error={"code": "INVALID_PROVIDER", "detail": str(e)},
+                ),
+            )
+    validated_api_base = None
     if req.apiBase:
-        agent.API_URL = req.apiBase
-    if req.apiKey:
-        agent.NEMOTRON_API_KEY = req.apiKey
-        os.environ["NEMOTRON_API_KEY"] = req.apiKey
+        try:
+            validated_api_base = v2_v3.validate_outbound_url(
+                req.apiBase.strip(), allow_loopback_http=True
+            )
+        except ValueError as e:
+            return JSONResponse(
+                status_code=400,
+                content=get_envelope(
+                    False,
+                    str(e),
+                    error={"code": "UNSAFE_PROVIDER_URL", "detail": str(e)},
+                ),
+            )
 
+    if req.provider is not None:
+        provider_changed = target_pid != v2_v3.normalize_provider_id(agent.ACTIVE_PROVIDER)
+        agent.ACTIVE_PROVIDER = target_pid
+        spec = v2_v3.PROVIDER_SPECS[target_pid]
+        if provider_changed and not req.modelName:
+            agent.MODEL_NAME = spec["defaultModel"]
+        if provider_changed and not validated_api_base:
+            agent.API_URL = spec["defaultApiBase"]
+
+    if req.modelName:
+        agent.MODEL_NAME = req.modelName.strip()
+    if validated_api_base:
+        agent.API_URL = validated_api_base
+    if req.apiKey:
+        v2_v3.set_provider_api_key(target_pid, req.apiKey)
+        if target_pid == "nemotron":
+            agent.NEMOTRON_API_KEY = req.apiKey
+            os.environ["NEMOTRON_API_KEY"] = req.apiKey
+
+    _record_workspace_audit(
+        "config_update",
+        f"provider:{target_pid}",
+        f"model={agent.MODEL_NAME}",
+    )
     return get_envelope(
         True,
         "Configuration updated successfully",
         _build_safe_config_data(request),
     )
+
+
+# ============================================================================
+# V2 & V3 ENDPOINTS (LOOPBACK-ONLY, PREVIEW-GATED, GOVERNANCE-AWARE)
+# ============================================================================
+
+@app.get("/providers")
+def list_providers(request: Request):
+    cfg = _build_safe_config_data(request)
+    return get_envelope(
+        True,
+        "LLM providers retrieved",
+        {"activeProvider": cfg["provider"], "providers": cfg["providers"]},
+    )
+
+
+@app.get("/agents")
+def list_agents():
+    return get_envelope(
+        True,
+        "Multi-agent runtime topology retrieved",
+        {
+            "agents": agent.AGENT_ROLES,
+            "supportedModes": ["core", "full", "architect", "debugger", "security_auditor", "tester", "documenter"],
+        },
+    )
+
+
+@app.get("/skills")
+def list_skills():
+    root_path = active_workspace.get("rootPath")
+    db_path = active_workspace.get("db_path")
+    ws_id = active_workspace.get("id")
+    conn = None
+    try:
+        if db_path and os.path.isfile(db_path):
+            conn = db.get_connection(db_path)
+        skills = v2_v3.get_all_skills(root_path=root_path, conn=conn, workspace_id=ws_id)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(
+        True,
+        "Skills retrieved",
+        {"skills": skills, "total": len(skills)},
+    )
+
+
+@app.get("/plugins")
+def get_plugins():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        plugins = v2_v3.discover_workspace_plugins(
+            active_workspace["rootPath"], conn=conn, workspace_id=active_workspace["id"]
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(
+        True,
+        "Plugins retrieved",
+        {"plugins": plugins, "total": len(plugins)},
+    )
+
+
+@app.post("/plugins/register")
+def register_plugin(req: PluginRegisterRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gov_err = _enforce_workspace_governance("plugin_manage")
+    if gov_err is not None:
+        return gov_err
+
+    try:
+        norm = v2_v3.validate_and_normalize_plugin(req.manifest)
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                str(e),
+                error={"code": "INVALID_PLUGIN_MANIFEST", "detail": str(e)},
+            ),
+        )
+
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        saved = db.upsert_plugin(
+            conn,
+            active_workspace["id"],
+            norm["id"],
+            norm["name"],
+            norm["version"],
+            norm,
+            enabled=True,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "plugin_register",
+            norm["id"],
+            f"{norm['name']}@{norm['version']}",
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, f"Plugin '{norm['name']}' registered", saved)
+
+
+@app.delete("/plugins/{plugin_id}")
+def remove_plugin(plugin_id: str):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gov_err = _enforce_workspace_governance("plugin_manage")
+    if gov_err is not None:
+        return gov_err
+
+    clean_id = (plugin_id or "").strip().lower()
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        deleted = db.delete_plugin(conn, active_workspace["id"], clean_id)
+        if deleted:
+            db.append_audit_log(conn, active_workspace["id"], "plugin_delete", clean_id, "Removed plugin")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if not deleted:
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(
+                False,
+                "Plugin not found",
+                error={"code": "PLUGIN_NOT_FOUND", "detail": f"Plugin '{clean_id}' is not registered in SQLite."},
+            ),
+        )
+    return get_envelope(True, f"Plugin '{clean_id}' removed", {"deleted": True, "id": clean_id})
+
+
+@app.post("/security/scan")
+def security_scan(req: Optional[SecurityScanRequest] = Body(default=None)):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    subpath = req.subpath if req else None
+    max_findings = req.maxFindings if req else 200
+
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        report = v2_v3.scan_workspace_security(
+            active_workspace["rootPath"],
+            subpath=subpath,
+            conn=conn,
+            workspace_id=active_workspace["id"],
+            max_findings=max_findings,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "security_scan",
+            subpath or ".",
+            f"total={report['summary']['total']} critical={report['summary']['critical']}",
+        )
+    except ValueError as e:
+        msg = str(e)
+        status = 403 if ("traversal" in msg.lower() or "outside" in msg.lower()) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "SECURITY_SCAN_REJECTED"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, "Security analysis completed", report)
+
+
+@app.post("/testing/generate")
+def testing_generate(req: TestGenerateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        symbols = db.get_symbols(conn, active_workspace["id"])
+        result = v2_v3.generate_test_preview(
+            active_workspace["rootPath"],
+            req.targetFile,
+            symbols=symbols,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "test_generate_preview",
+            result["testFile"],
+            f"source={result['sourceFile']}",
+        )
+    except FileNotFoundError as e:
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(False, str(e), error={"code": "FILE_NOT_FOUND", "detail": str(e)}),
+        )
+    except ValueError as e:
+        msg = str(e)
+        status = 403 if ("traversal" in msg.lower() or "outside" in msg.lower()) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "TEST_GENERATION_REJECTED"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, f"Test preview generated for {result['sourceFile']}", result)
+
+
+@app.post("/testing/run")
+def testing_run(req: TestRunRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "execute workspace test runner")
+    if gate_err is not None:
+        return gate_err
+    gov_err = _enforce_workspace_governance("test_run", target_path=req.target)
+    if gov_err is not None:
+        return gov_err
+
+    try:
+        result = v2_v3.run_workspace_tests(
+            active_workspace["rootPath"],
+            runner=req.runner,
+            target=req.target,
+            approved=req.approved,
+        )
+        _record_workspace_audit(
+            "test_run",
+            req.target or req.runner,
+            f"passed={result['passed']} exit={result['exitCode']}",
+        )
+    except FileNotFoundError as e:
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(False, str(e), error={"code": "FILE_NOT_FOUND", "detail": str(e)}),
+        )
+    except TimeoutError as e:
+        return JSONResponse(
+            status_code=408,
+            content=get_envelope(False, str(e), error={"code": "TEST_TIMEOUT", "detail": str(e)}),
+        )
+    except ValueError as e:
+        msg = str(e)
+        status = 403 if ("traversal" in msg.lower() or "outside" in msg.lower()) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "TEST_RUN_REJECTED"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+    return get_envelope(True, "Workspace test run completed", result)
+
+
+@app.post("/refactor/preview")
+def refactor_preview(req: RefactorPreviewRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        symbols = db.get_symbols(conn, active_workspace["id"])
+        result = v2_v3.preview_multifile_refactor(
+            root_path=active_workspace["rootPath"],
+            operation=req.operation,
+            symbols=symbols,
+            old_name=req.oldName,
+            new_name=req.newName,
+            source_file=req.sourceFile,
+            target_file=req.targetFile,
+            symbol_name=req.symbolName,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "refactor_preview",
+            req.operation,
+            f"previews={len(result.get('previews', []))}",
+        )
+    except FileNotFoundError as e:
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(False, str(e), error={"code": "FILE_NOT_FOUND", "detail": str(e)}),
+        )
+    except ValueError as e:
+        msg = str(e)
+        status = 403 if ("traversal" in msg.lower() or "outside" in msg.lower()) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "REFACTOR_REJECTED"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, f"Refactor '{req.operation}' preview generated", result)
+
+
+@app.post("/project/generate")
+def project_generate(req: ProjectGenerateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    try:
+        result = v2_v3.generate_project_scaffold_previews(
+            root_path=active_workspace["rootPath"],
+            template=req.template,
+            project_name=req.projectName,
+            description=req.description,
+        )
+        _record_workspace_audit(
+            "project_generate_preview",
+            req.template,
+            f"files={result['fileCount']}",
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "SCAFFOLD_REJECTED", "detail": str(e)}),
+        )
+    return get_envelope(
+        True,
+        f"Project scaffold preview generated ({result['fileCount']} files)",
+        result,
+    )
+
+
+@app.get("/memory/sync/export")
+def export_memory_sync(signingSecret: Optional[str] = None):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        ws_name = os.path.basename(active_workspace["rootPath"]) or "workspace"
+        bundle = v2_v3.export_team_memory_bundle(
+            conn,
+            active_workspace["id"],
+            workspace_name=ws_name,
+            signing_secret=signingSecret,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "memory_sync_export",
+            ws_name,
+            f"items={bundle['itemCount']}",
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, "Team memory bundle exported", bundle)
+
+
+@app.post("/memory/sync/import")
+def import_memory_sync(req: TeamMemoryImportRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "import shared team memory bundle")
+    if gate_err is not None:
+        return gate_err
+    gov_err = _enforce_workspace_governance("memory_sync")
+    if gov_err is not None:
+        return gov_err
+
+    conn = None
+    try:
+        conn = db.get_connection(active_workspace["db_path"])
+        result = v2_v3.import_team_memory_bundle(
+            conn,
+            active_workspace["id"],
+            bundle=req.bundle,
+            strategy=req.strategy,
+            signing_secret=req.signingSecret,
+            approved=req.approved,
+        )
+        context_engine.clear_cache(active_workspace["id"])
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "memory_sync_import",
+            req.strategy,
+            f"imported={result['importedCount']} skipped={result['skippedCount']}",
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "SYNC_INTEGRITY_ERROR", "detail": str(e)}),
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_envelope(True, "Team memory bundle imported", result)
+
+
+@app.post("/memory/sync/push")
+async def push_memory_sync(req: TeamMemoryRemoteSyncRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "push team memory bundle to remote endpoint")
+    if gate_err is not None:
+        return gate_err
+    gov_err = _enforce_workspace_governance("memory_sync")
+    if gov_err is not None:
+        return gov_err
+
+    try:
+        clean_url = v2_v3.validate_outbound_url(req.endpointUrl, allow_loopback_http=True)
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "UNSAFE_SYNC_URL", "detail": str(e)}),
+        )
+
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        ws_name = os.path.basename(active_workspace["rootPath"]) or "workspace"
+        bundle = v2_v3.export_team_memory_bundle(
+            conn, active_workspace["id"], workspace_name=ws_name, signing_secret=req.signingSecret
+        )
+    finally:
+        conn.close()
+
+    headers = {"Content-Type": "application/json"}
+    if req.authToken:
+        headers["Authorization"] = f"Bearer {req.authToken.strip()}"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(clean_url, headers=headers, json=bundle)
+        if resp.status_code >= 400:
+            return JSONResponse(
+                status_code=502,
+                content=get_envelope(
+                    False,
+                    f"Remote sync server returned HTTP {resp.status_code}",
+                    error={"code": "REMOTE_SYNC_HTTP_ERROR", "detail": f"HTTP {resp.status_code}"},
+                ),
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=502,
+            content=get_envelope(
+                False,
+                "Failed to reach remote team sync endpoint",
+                error={"code": "REMOTE_SYNC_UNREACHABLE", "detail": str(e)},
+            ),
+        )
+
+    _record_workspace_audit("memory_sync_push", clean_url, f"items={bundle['itemCount']}")
+    return get_envelope(
+        True,
+        "Team memory bundle pushed successfully",
+        {"endpointUrl": clean_url, "pushedItems": bundle["itemCount"], "sha256": bundle["sha256"]},
+    )
+
+
+@app.post("/memory/sync/pull")
+async def pull_memory_sync(req: TeamMemoryRemoteSyncRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, "pull team memory bundle from remote endpoint")
+    if gate_err is not None:
+        return gate_err
+    gov_err = _enforce_workspace_governance("memory_sync")
+    if gov_err is not None:
+        return gov_err
+
+    try:
+        clean_url = v2_v3.validate_outbound_url(req.endpointUrl, allow_loopback_http=True)
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "UNSAFE_SYNC_URL", "detail": str(e)}),
+        )
+
+    headers = {"Accept": "application/json"}
+    if req.authToken:
+        headers["Authorization"] = f"Bearer {req.authToken.strip()}"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(clean_url, headers=headers)
+        if resp.status_code >= 400:
+            return JSONResponse(
+                status_code=502,
+                content=get_envelope(
+                    False,
+                    f"Remote sync server returned HTTP {resp.status_code}",
+                    error={"code": "REMOTE_SYNC_HTTP_ERROR", "detail": f"HTTP {resp.status_code}"},
+                ),
+            )
+        bundle = resp.json()
+    except Exception as e:
+        return JSONResponse(
+            status_code=502,
+            content=get_envelope(
+                False,
+                "Failed to fetch remote team memory bundle",
+                error={"code": "REMOTE_SYNC_UNREACHABLE", "detail": str(e)},
+            ),
+        )
+
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        result = v2_v3.import_team_memory_bundle(
+            conn,
+            active_workspace["id"],
+            bundle=bundle,
+            strategy=req.strategy,
+            signing_secret=req.signingSecret,
+            approved=True,
+        )
+        context_engine.clear_cache(active_workspace["id"])
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "memory_sync_pull",
+            clean_url,
+            f"imported={result['importedCount']}",
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "SYNC_INTEGRITY_ERROR", "detail": str(e)}),
+        )
+    finally:
+        conn.close()
+
+    return get_envelope(True, "Team memory bundle pulled and merged", result)
+
+
+@app.get("/governance/policy")
+def get_governance():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        policy = db.get_governance_policy(conn, active_workspace["id"])
+    finally:
+        conn.close()
+    return get_envelope(True, "Governance policy retrieved", policy)
+
+
+@app.post("/governance/policy")
+def update_governance(req: GovernancePolicyUpdateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gov_err = _enforce_workspace_governance("policy_manage")
+    if gov_err is not None:
+        return gov_err
+
+    clean_role = (req.activeRole or "admin").strip().lower()
+    if clean_role not in v2_v3.VALID_ROLES:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(
+                False,
+                f"Invalid role '{req.activeRole}'",
+                error={
+                    "code": "INVALID_GOVERNANCE_ROLE",
+                    "detail": f"Supported roles: {', '.join(v2_v3.VALID_ROLES)}.",
+                },
+            ),
+        )
+
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        saved = db.save_governance_policy(
+            conn,
+            active_workspace["id"],
+            active_role=clean_role,
+            active_actor=(req.activeActor or "local-owner").strip()[:80] or "local-owner",
+            protected_globs=req.protectedGlobs,
+            require_review=req.requireReview,
+            sso_issuer=req.ssoIssuer,
+            sso_audience=req.ssoAudience,
+        )
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "governance_policy_update",
+            f"role:{clean_role}",
+            f"actor={saved['activeActor']} globs={len(saved['protectedGlobs'])}",
+        )
+    finally:
+        conn.close()
+    return get_envelope(True, "Governance policy updated", saved)
+
+
+@app.get("/governance/audit")
+def get_governance_audit(limit: int = 50):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        audit_data = db.get_audit_logs(conn, active_workspace["id"], limit=limit)
+    finally:
+        conn.close()
+    return get_envelope(True, "Audit trail retrieved", audit_data)
+
+
+@app.post("/governance/sso/verify")
+def verify_sso(req: SsoVerifyRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+
+    secret = (req.secret or os.getenv("SSO_JWT_SECRET") or "").strip()
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        current_policy = db.get_governance_policy(conn, active_workspace["id"])
+        pinned_iss = current_policy.get("ssoIssuer")
+        pinned_aud = current_policy.get("ssoAudience")
+        exp_iss = pinned_iss or req.expectedIssuer
+        exp_aud = pinned_aud or req.expectedAudience
+        verified = v2_v3.verify_sso_jwt(
+            token=req.token,
+            secret=secret,
+            expected_issuer=exp_iss,
+            expected_audience=exp_aud,
+        )
+        if req.activateSeat:
+            updated_policy = db.save_governance_policy(
+                conn,
+                active_workspace["id"],
+                active_role=verified["role"],
+                active_actor=verified["subject"],
+                protected_globs=current_policy.get("protectedGlobs") or [],
+                require_review=current_policy.get("requireReview", True),
+                sso_issuer=pinned_iss,
+                sso_audience=pinned_aud,
+            )
+            verified["policy"] = updated_policy
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "sso_seat_verified",
+            verified["subject"],
+            f"role={verified['role']}",
+            actor=verified["subject"],
+            role=verified["role"],
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=401,
+            content=get_envelope(
+                False,
+                str(e),
+                error={"code": "SSO_VERIFICATION_FAILED", "detail": str(e)},
+            ),
+        )
+    finally:
+        conn.close()
+    return get_envelope(True, "Enterprise SSO token verified", verified)
+
+
+@app.get("/ide/companions")
+def ide_companions(request: Request):
+    port = _resolve_port(request)
+    return get_envelope(
+        True,
+        "IDE companion bridge metadata retrieved",
+        v2_v3.get_ide_companions_metadata("127.0.0.1", port),
+    )
+
+
+@app.post("/ide/context")
+def ide_context(req: IdeContextRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        symbols = db.get_symbols(conn, active_workspace["id"])
+        ctx = v2_v3.query_ide_context(
+            active_workspace["rootPath"],
+            symbols=symbols,
+            file_path=req.filePath,
+            symbol_name=req.symbolName,
+            line=req.line,
+        )
+    except ValueError as e:
+        msg = str(e)
+        status = 403 if ("traversal" in msg.lower() or "outside" in msg.lower()) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "IDE_CONTEXT_REJECTED"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+    finally:
+        conn.close()
+    return get_envelope(True, "IDE symbol context retrieved", ctx)
+
+
+@app.post("/cicd/workflow/preview")
+def cicd_workflow_preview():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    real_root = os.path.realpath(active_workspace["rootPath"])
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        file_hashes = db.get_file_hashes(conn, active_workspace["id"])
+        stack = _detect_stack_from_workspace(real_root, list(file_hashes.keys()))
+        result = v2_v3.generate_cicd_workflow_preview(real_root, stack)
+        db.append_audit_log(
+            conn,
+            active_workspace["id"],
+            "cicd_workflow_preview",
+            result["workflowPath"],
+            ",".join(stack),
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "CICD_PREVIEW_FAILED", "detail": str(e)}),
+        )
+    finally:
+        conn.close()
+    return get_envelope(True, "CI/CD GitHub Actions workflow preview generated", result)
+
+
+@app.post("/integrations/payload")
+def integrations_payload(req: IntegrationPayloadRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    findings: List[Dict[str, Any]] = []
+    if req.includeSecurityFindings:
+        conn = db.get_connection(active_workspace["db_path"])
+        try:
+            scan = v2_v3.scan_workspace_security(
+                active_workspace["rootPath"],
+                conn=conn,
+                workspace_id=active_workspace["id"],
+                max_findings=10,
+            )
+            findings = scan["findings"]
+        finally:
+            conn.close()
+    try:
+        built = v2_v3.build_integration_payload(
+            provider=req.provider,
+            title=req.title,
+            summary=req.summary,
+            project_key=req.projectKey,
+            severity=req.severity,
+            findings=findings,
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "INVALID_INTEGRATION_PROVIDER", "detail": str(e)}),
+        )
+    return get_envelope(True, f"{built['provider'].upper()} integration payload prepared", built)
+
+
+@app.post("/integrations/dispatch")
+async def integrations_dispatch(req: IntegrationDispatchRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    gate_err = _require_approval(req.approved, f"dispatch {req.provider} webhook")
+    if gate_err is not None:
+        return gate_err
+    gov_err = _enforce_workspace_governance("webhook_dispatch")
+    if gov_err is not None:
+        return gov_err
+
+    try:
+        clean_url = v2_v3.validate_outbound_url(req.webhookUrl, allow_loopback_http=True)
+        built = v2_v3.build_integration_payload(
+            provider=req.provider,
+            title=req.title,
+            summary=req.summary,
+            project_key=req.projectKey,
+            severity=req.severity,
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "WEBHOOK_DISPATCH_REJECTED", "detail": str(e)}),
+        )
+
+    headers = {"Content-Type": "application/json"}
+    if req.authToken:
+        headers["Authorization"] = f"Bearer {req.authToken.strip()}"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(clean_url, headers=headers, json=built["payload"])
+        if resp.status_code >= 400:
+            return JSONResponse(
+                status_code=502,
+                content=get_envelope(
+                    False,
+                    f"Integration endpoint returned HTTP {resp.status_code}",
+                    error={"code": "WEBHOOK_HTTP_ERROR", "detail": f"HTTP {resp.status_code}"},
+                ),
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=502,
+            content=get_envelope(
+                False,
+                "Failed to reach integration webhook endpoint",
+                error={"code": "WEBHOOK_UNREACHABLE", "detail": str(e)},
+            ),
+        )
+
+    _record_workspace_audit("integration_dispatch", built["provider"], clean_url)
+    return get_envelope(
+        True,
+        f"Dispatched payload to {built['provider']}",
+        {"provider": built["provider"], "statusCode": resp.status_code},
+    )
+
+
+@app.get("/analytics/dashboard")
+def analytics_dashboard():
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        dashboard = v2_v3.compute_repository_analytics(
+            conn,
+            active_workspace["id"],
+            active_workspace["rootPath"],
+            workspace_state=active_workspace.get("state", "READY"),
+        )
+    finally:
+        conn.close()
+    return get_envelope(True, "Repository analytics dashboard computed", dashboard)
+
+
+@app.get("/collab/state")
+def collab_state(targetPath: Optional[str] = None):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    ws_id = active_workspace["id"]
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        annotations = db.list_collab_annotations(conn, ws_id, target_path=targetPath)
+    finally:
+        conn.close()
+    peers = v2_v3.COLLAB_HUB.get_peers(ws_id)
+    return get_envelope(
+        True,
+        "Collaboration state retrieved",
+        {"workspaceId": ws_id, "peers": peers, "annotations": annotations},
+    )
+
+
+@app.post("/collab/annotations")
+async def collab_create_annotation(req: CollabAnnotationCreateRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    ws_id = active_workspace["id"]
+    try:
+        tool_runtime.validate_workspace_path(active_workspace["rootPath"], req.targetPath)
+    except ValueError as e:
+        msg = str(e)
+        lower_msg = msg.lower()
+        status = 403 if ("traversal" in lower_msg or "outside" in lower_msg or "different drive" in lower_msg) else 400
+        code = "PATH_TRAVERSAL_DENIED" if status == 403 else "INVALID_TARGET_PATH"
+        return JSONResponse(
+            status_code=status,
+            content=get_envelope(False, msg, error={"code": code, "detail": msg}),
+        )
+
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        ann = db.add_collab_annotation(
+            conn,
+            ws_id,
+            author=req.author,
+            target_path=req.targetPath,
+            content=req.content,
+            line=req.line,
+            preview_id=req.previewId,
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content=get_envelope(False, str(e), error={"code": "INVALID_ANNOTATION", "detail": str(e)}),
+        )
+    finally:
+        conn.close()
+
+    await v2_v3.COLLAB_HUB.broadcast(ws_id, {"type": "annotation_added", "annotation": ann})
+    return get_envelope(True, "Collaboration annotation added", ann)
+
+
+@app.post("/collab/annotations/resolve")
+async def collab_resolve_annotation(req: CollabAnnotationResolveRequest):
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        return ws_err
+    ws_id = active_workspace["id"]
+    conn = db.get_connection(active_workspace["db_path"])
+    try:
+        ok = db.resolve_collab_annotation(conn, ws_id, req.annotationId, resolved=req.resolved)
+    finally:
+        conn.close()
+    if not ok:
+        return JSONResponse(
+            status_code=404,
+            content=get_envelope(
+                False,
+                "Annotation not found",
+                error={"code": "ANNOTATION_NOT_FOUND", "detail": f"Annotation '{req.annotationId}' not found."},
+            ),
+        )
+    await v2_v3.COLLAB_HUB.broadcast(
+        ws_id,
+        {"type": "annotation_resolved", "annotationId": req.annotationId, "resolved": req.resolved},
+    )
+    return get_envelope(
+        True,
+        "Annotation updated",
+        {"annotationId": req.annotationId, "resolved": req.resolved},
+    )
+
+
+@app.websocket("/collab/room")
+async def websocket_collab_room(websocket: WebSocket):
+    await websocket.accept()
+    ws_err = ensure_active_workspace()
+    if ws_err:
+        await websocket.send_json({"type": "error", "error": ws_err["error"]})
+        await websocket.close()
+        return
+
+    ws_id = active_workspace["id"]
+    peer_id = str(uuid.uuid4())[:8]
+    joined = False
+    try:
+        init_data = await websocket.receive_json()
+        display_name = str(init_data.get("displayName") or "Engineer")
+        role = str(init_data.get("role") or "developer")
+        await v2_v3.COLLAB_HUB.join(ws_id, peer_id, display_name, websocket, role=role)
+        joined = True
+
+        while True:
+            msg = await websocket.receive_json()
+            mtype = msg.get("type")
+            if mtype == "cursor":
+                await v2_v3.COLLAB_HUB.update_cursor(
+                    ws_id,
+                    peer_id,
+                    active_file=msg.get("activeFile"),
+                    cursor_line=msg.get("cursorLine"),
+                )
+            elif mtype == "ping":
+                await websocket.send_json({"type": "pong", "peerId": peer_id})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if joined:
+            await v2_v3.COLLAB_HUB.leave(ws_id, peer_id)
 
 
 def hashlib_path(path: str) -> str:

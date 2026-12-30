@@ -3,11 +3,13 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 SPEC_VERSION = "spec-v1.0.0"
+_audit_lock = threading.RLock()
 
 
 def _utc_now_iso() -> str:
@@ -156,6 +158,8 @@ def init_db(db_path: str) -> None:
         "CREATE INDEX IF NOT EXISTS idx_graph_layout_ws ON graph_layout(workspace_id)"
     )
 
+    _ensure_v2_v3_tables(cursor)
+
     cursor.execute(
         """
         INSERT OR IGNORE INTO schema_version (id, spec_version, updated_at)
@@ -171,7 +175,11 @@ def init_db(db_path: str) -> None:
 def get_connection(db_path: str) -> sqlite3.Connection:
     """Get a WAL-configured SQLite connection with foreign keys and busy timeout."""
     conn = sqlite3.connect(db_path, timeout=10.0)
-    return _configure_connection(conn)
+    try:
+        return _configure_connection(conn)
+    except Exception:
+        conn.close()
+        raise
 
 
 def get_schema_version(conn: sqlite3.Connection) -> Optional[str]:
@@ -652,3 +660,473 @@ def save_graph_layout(
         saved += 1
     conn.commit()
     return saved
+
+
+def _ensure_v2_v3_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS plugins (
+        id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, id),
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS governance_policies (
+        workspace_id TEXT PRIMARY KEY,
+        active_role TEXT NOT NULL DEFAULT 'admin',
+        active_actor TEXT NOT NULL DEFAULT 'local-owner',
+        protected_globs TEXT NOT NULL DEFAULT '[]',
+        require_review INTEGER NOT NULL DEFAULT 1,
+        sso_issuer TEXT,
+        sso_audience TEXT,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        workspace_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        entry_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS collab_annotations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        author TEXT NOT NULL,
+        target_path TEXT NOT NULL,
+        line INTEGER,
+        preview_id TEXT,
+        content TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_ws_seq ON audit_logs(workspace_id, seq)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_collab_ann_ws ON collab_annotations(workspace_id, created_at)"
+    )
+
+
+def upsert_plugin(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    plugin_id: str,
+    name: str,
+    version: str,
+    manifest: Dict[str, Any],
+    enabled: bool = True,
+) -> Dict[str, Any]:
+    _ensure_workspace_exists(conn, workspace_id)
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    now = _utc_now_iso()
+    manifest_str = json.dumps(manifest, sort_keys=True)
+    cursor.execute(
+        """
+        INSERT INTO plugins (id, workspace_id, name, version, manifest_json, enabled, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, id) DO UPDATE SET
+            name = excluded.name,
+            version = excluded.version,
+            manifest_json = excluded.manifest_json,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at
+        """,
+        (plugin_id, workspace_id, name, version, manifest_str, 1 if enabled else 0, now),
+    )
+    conn.commit()
+    return {
+        "id": plugin_id,
+        "workspaceId": workspace_id,
+        "name": name,
+        "version": version,
+        "manifest": manifest,
+        "enabled": bool(enabled),
+        "updatedAt": now,
+    }
+
+
+def list_plugins(conn: sqlite3.Connection, workspace_id: str) -> List[Dict[str, Any]]:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    cursor.execute(
+        "SELECT * FROM plugins WHERE workspace_id = ? ORDER BY name ASC, id ASC",
+        (workspace_id,),
+    )
+    items: List[Dict[str, Any]] = []
+    for row in cursor.fetchall():
+        try:
+            manifest = json.loads(row["manifest_json"])
+        except Exception:
+            manifest = {}
+        items.append(
+            {
+                "id": row["id"],
+                "workspaceId": row["workspace_id"],
+                "name": row["name"],
+                "version": row["version"],
+                "manifest": manifest,
+                "enabled": bool(row["enabled"]),
+                "updatedAt": row["updated_at"],
+            }
+        )
+    return items
+
+
+def delete_plugin(conn: sqlite3.Connection, workspace_id: str, plugin_id: str) -> bool:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    cursor.execute(
+        "DELETE FROM plugins WHERE workspace_id = ? AND id = ?",
+        (workspace_id, plugin_id),
+    )
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    return deleted
+
+
+def get_governance_policy(conn: sqlite3.Connection, workspace_id: str) -> Dict[str, Any]:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    cursor.execute(
+        "SELECT * FROM governance_policies WHERE workspace_id = ?",
+        (workspace_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return {
+            "workspaceId": workspace_id,
+            "activeRole": "admin",
+            "activeActor": "local-owner",
+            "protectedGlobs": [],
+            "requireReview": True,
+            "ssoIssuer": None,
+            "ssoAudience": None,
+            "updatedAt": None,
+        }
+    try:
+        globs = json.loads(row["protected_globs"] or "[]")
+        if not isinstance(globs, list):
+            globs = []
+    except Exception:
+        globs = []
+    return {
+        "workspaceId": row["workspace_id"],
+        "activeRole": row["active_role"],
+        "activeActor": row["active_actor"],
+        "protectedGlobs": [str(g) for g in globs if str(g).strip()],
+        "requireReview": bool(row["require_review"]),
+        "ssoIssuer": row["sso_issuer"],
+        "ssoAudience": row["sso_audience"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def save_governance_policy(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    active_role: str = "admin",
+    active_actor: str = "local-owner",
+    protected_globs: Optional[List[str]] = None,
+    require_review: bool = True,
+    sso_issuer: Optional[str] = None,
+    sso_audience: Optional[str] = None,
+) -> Dict[str, Any]:
+    _ensure_workspace_exists(conn, workspace_id)
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    now = _utc_now_iso()
+    clean_globs = [str(g).strip() for g in (protected_globs or []) if str(g).strip()]
+    cursor.execute(
+        """
+        INSERT INTO governance_policies (
+            workspace_id, active_role, active_actor, protected_globs,
+            require_review, sso_issuer, sso_audience, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET
+            active_role = excluded.active_role,
+            active_actor = excluded.active_actor,
+            protected_globs = excluded.protected_globs,
+            require_review = excluded.require_review,
+            sso_issuer = excluded.sso_issuer,
+            sso_audience = excluded.sso_audience,
+            updated_at = excluded.updated_at
+        """,
+        (
+            workspace_id,
+            active_role,
+            active_actor,
+            json.dumps(clean_globs),
+            1 if require_review else 0,
+            sso_issuer,
+            sso_audience,
+            now,
+        ),
+    )
+    conn.commit()
+    return get_governance_policy(conn, workspace_id)
+
+
+def _compute_audit_hash(
+    prev_hash: str,
+    workspace_id: str,
+    actor: str,
+    role: str,
+    action: str,
+    target: str,
+    detail: str,
+    created_at: str,
+) -> str:
+    payload = f"{prev_hash}|{workspace_id}|{actor}|{role}|{action}|{target}|{detail}|{created_at}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def append_audit_log(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    action: str,
+    target: str,
+    detail: str = "",
+    actor: Optional[str] = None,
+    role: Optional[str] = None,
+) -> Dict[str, Any]:
+    with _audit_lock:
+        _ensure_workspace_exists(conn, workspace_id)
+        cursor = conn.cursor()
+        _ensure_v2_v3_tables(cursor)
+
+        if not actor or not role:
+            policy = get_governance_policy(conn, workspace_id)
+            actor = actor or policy["activeActor"]
+            role = role or policy["activeRole"]
+
+        cursor.execute(
+            "SELECT entry_hash FROM audit_logs WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1",
+            (workspace_id,),
+        )
+        last_row = cursor.fetchone()
+        prev_hash = last_row["entry_hash"] if last_row else "GENESIS"
+        now = _utc_now_iso()
+        entry_id = str(uuid.uuid4())
+        entry_hash = _compute_audit_hash(
+            prev_hash, workspace_id, actor, role, action, target, detail, now
+        )
+        cursor.execute(
+            """
+            INSERT INTO audit_logs (
+                id, workspace_id, actor, role, action, target, detail,
+                prev_hash, entry_hash, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_id,
+                workspace_id,
+                actor,
+                role,
+                action,
+                target,
+                detail,
+                prev_hash,
+                entry_hash,
+                now,
+            ),
+        )
+        conn.commit()
+    return {
+        "id": entry_id,
+        "workspaceId": workspace_id,
+        "actor": actor,
+        "role": role,
+        "action": action,
+        "target": target,
+        "detail": detail,
+        "prevHash": prev_hash,
+        "entryHash": entry_hash,
+        "createdAt": now,
+    }
+
+
+def get_audit_logs(
+    conn: sqlite3.Connection, workspace_id: str, limit: int = 50
+) -> Dict[str, Any]:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    cursor.execute(
+        "SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY seq ASC",
+        (workspace_id,),
+    )
+    all_rows = cursor.fetchall()
+    chain_valid = True
+    expected_prev = "GENESIS"
+    for r in all_rows:
+        if r["prev_hash"] != expected_prev:
+            chain_valid = False
+            break
+        recomputed = _compute_audit_hash(
+            r["prev_hash"],
+            r["workspace_id"],
+            r["actor"],
+            r["role"],
+            r["action"],
+            r["target"],
+            r["detail"],
+            r["created_at"],
+        )
+        if recomputed != r["entry_hash"]:
+            chain_valid = False
+            break
+        expected_prev = r["entry_hash"]
+
+    safe_limit = max(1, min(int(limit), 500))
+    sliced = list(reversed(all_rows))[:safe_limit]
+    entries = [
+        {
+            "id": r["id"],
+            "seq": r["seq"],
+            "workspaceId": r["workspace_id"],
+            "actor": r["actor"],
+            "role": r["role"],
+            "action": r["action"],
+            "target": r["target"],
+            "detail": r["detail"],
+            "prevHash": r["prev_hash"],
+            "entryHash": r["entry_hash"],
+            "createdAt": r["created_at"],
+        }
+        for r in sliced
+    ]
+    return {
+        "entries": entries,
+        "total": len(all_rows),
+        "chainValid": chain_valid,
+    }
+
+
+def add_collab_annotation(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    author: str,
+    target_path: str,
+    content: str,
+    line: Optional[int] = None,
+    preview_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_author = (author or "Collaborator").strip() or "Collaborator"
+    clean_target = (target_path or "").strip().replace("\\", "/")
+    clean_content = (content or "").strip()
+    if not clean_content:
+        raise ValueError("Annotation content cannot be empty.")
+
+    _ensure_workspace_exists(conn, workspace_id)
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    now = _utc_now_iso()
+    ann_id = str(uuid.uuid4())
+    safe_line = int(line) if line is not None and int(line) > 0 else None
+    cursor.execute(
+        """
+        INSERT INTO collab_annotations (
+            id, workspace_id, author, target_path, line, preview_id,
+            content, resolved, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (ann_id, workspace_id, clean_author, clean_target, safe_line, preview_id, clean_content, now),
+    )
+    conn.commit()
+    return {
+        "id": ann_id,
+        "workspaceId": workspace_id,
+        "author": clean_author,
+        "targetPath": clean_target,
+        "line": safe_line,
+        "previewId": preview_id,
+        "content": clean_content,
+        "resolved": False,
+        "createdAt": now,
+    }
+
+
+def list_collab_annotations(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    target_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    if target_path and target_path.strip():
+        norm_target = target_path.strip().replace("\\", "/")
+        cursor.execute(
+            """
+            SELECT * FROM collab_annotations
+            WHERE workspace_id = ? AND target_path = ?
+            ORDER BY created_at DESC
+            """,
+            (workspace_id, norm_target),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT * FROM collab_annotations
+            WHERE workspace_id = ?
+            ORDER BY created_at DESC
+            """,
+            (workspace_id,),
+        )
+    return [
+        {
+            "id": r["id"],
+            "workspaceId": r["workspace_id"],
+            "author": r["author"],
+            "targetPath": r["target_path"],
+            "line": r["line"],
+            "previewId": r["preview_id"],
+            "content": r["content"],
+            "resolved": bool(r["resolved"]),
+            "createdAt": r["created_at"],
+        }
+        for r in cursor.fetchall()
+    ]
+
+
+def resolve_collab_annotation(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    annotation_id: str,
+    resolved: bool = True,
+) -> bool:
+    cursor = conn.cursor()
+    _ensure_v2_v3_tables(cursor)
+    cursor.execute(
+        """
+        UPDATE collab_annotations
+        SET resolved = ?
+        WHERE workspace_id = ? AND id = ?
+        """,
+        (1 if resolved else 0, workspace_id, annotation_id),
+    )
+    updated = cursor.rowcount > 0
+    conn.commit()
+    return updated

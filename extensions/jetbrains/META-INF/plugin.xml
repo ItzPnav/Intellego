@@ -1,0 +1,24 @@
+<idea-plugin>
+  <id>com.intellego.jetbrains.companion</id>
+  <name>Intellego Companion</name>
+  <version>0.2.0</version>
+  <vendor url="https://github.com/ItzPnav">Intellego</vendor>
+  <description><![CDATA[
+    Loopback-only (127.0.0.1) JetBrains IDE companion connecting IntelliJ, PyCharm, and WebStorm
+    to Intellego's local Semantic Knowledge Graph, Multi-File Refactoring Engine, and Security Auditor.
+  ]]></description>
+  <depends>com.intellij.modules.platform</depends>
+  <actions>
+    <group id="Intellego.Menu" text="Intellego" description="Intellego Loopback Companion Actions">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <action id="Intellego.InspectSymbol"
+              class="com.intellego.companion.InspectSymbolAction"
+              text="Inspect Symbol in Knowledge Graph (127.0.0.1)"
+              description="Query POST http://127.0.0.1:8000/ide/context for 1-hop callers and callees"/>
+      <action id="Intellego.SecurityAudit"
+              class="com.intellego.companion.SecurityAuditAction"
+              text="Run Workspace Security Audit (127.0.0.1)"
+              description="Query POST http://127.0.0.1:8000/security/scan"/>
+    </group>
+  </actions>
+</idea-plugin>

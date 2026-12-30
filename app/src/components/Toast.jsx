@@ -1,5 +1,3 @@
-import React from 'react';
-
 /**
  * Toast notification per GEMINI.md Section 10.1 Rule 10:
  * Fixed bottom-right, --color-surface-3 background, --radius-md,

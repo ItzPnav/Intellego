@@ -1,6 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import MessageItem from './MessageItem';
-import { streamChatMessage, normalizeApiResponseError } from '../services/agentRuntime';
+import { streamChatMessage } from '../services/agentRuntime';
 
 export const INITIAL_MOCK_MESSAGES = [];
 
@@ -8,8 +8,11 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [stageLabel, setStageLabel] = useState(null);
+  const [agentMode, setAgentMode] = useState('core');
   const textareaRef = useRef(null);
   const messagesEndRef = useRef(null);
+
+  const QUICK_SKILLS = ['/architect', '/security', '/tester', '/debugger', '/explain', '/commit', '/reviewer'];
 
   // Auto-scroll on new message or streaming chunk
   const scrollToBottom = () => {
@@ -63,6 +66,7 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
     await streamChatMessage({
       message: promptText,
       sessionId: sessionId || null,
+      agentMode,
       onThinking: () => {
         setMessages((prev) =>
           prev.map((msg) =>
@@ -203,6 +207,26 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
 
       {/* Input Bar Region (#bottom-bar) */}
       <div id="bottom-bar">
+        <div className="skills-quick-strip">
+          {QUICK_SKILLS.map((sk) => (
+            <button
+              key={sk}
+              type="button"
+              className="quality-chip quality-chip-btn"
+              disabled={isStreaming}
+              onClick={() => {
+                setInputText((prev) => {
+                  const stripped = prev.replace(/^\/[a-z0-9_-]+\s*/i, '');
+                  return `${sk} ${stripped}`;
+                });
+                textareaRef.current?.focus();
+              }}
+              title={`Insert ${sk} V2 specialist skill`}
+            >
+              <span className="chip-label">{sk}</span>
+            </button>
+          ))}
+        </div>
         <div className="input-wrapper-chat">
           {/* Main auto-grow textarea */}
           <textarea
@@ -226,10 +250,17 @@ export default function ChatMode({ messages, setMessages, onToast, pendingPrompt
                 <span className="chip-label">Nemotron</span>
               </div>
 
-              {/* Quality Pill */}
-              <div className="quality-chip" title="Context Profile">
-                <span className="chip-label">Precise (Tree-sitter AST)</span>
-              </div>
+              {/* Quality / Multi-Agent Mode Pill */}
+              <button
+                type="button"
+                className="quality-chip quality-chip-btn"
+                onClick={() => setAgentMode((prev) => (prev === 'core' ? 'full' : 'core'))}
+                title="Toggle between Core 3-Agent (Planner -> Coder -> Reviewer) and V2 Full Multi-Agent Swarm"
+              >
+                <span className="chip-label">
+                  {agentMode === 'full' ? 'V2 Full Swarm (8 Agents)' : 'Precise (Tree-sitter AST)'}
+                </span>
+              </button>
 
               {isStreaming && stageLabel && (
                 <div className="quality-chip" aria-live="polite" title="LangGraph Agent Stage">

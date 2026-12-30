@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import {
   openWorkspace,
   getSavedWorkspaces,
@@ -22,7 +22,7 @@ export default function WorkspacePanel({
   const [sortAsc, setSortAsc] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
-  const [errorDetails, setErrorDetails] = useState(null);
+  const [errorDetails] = useState(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
   // Load real saved projects from localStorage on mount (no fake mock projects)

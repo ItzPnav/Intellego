@@ -1645,5 +1645,691 @@ def compute_area(w: int, h: int) -> int:
         self.assertTrue(os.path.exists(readme_path))
 
 
+def _make_hs256_jwt(header: dict, claims: dict, secret: str) -> str:
+    import base64
+    import hashlib
+    import hmac
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    h_seg = _b64u(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_seg = _b64u(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signing_in = f"{h_seg}.{p_seg}".encode("ascii")
+    if header.get("alg") == "none":
+        sig = ""
+    else:
+        sig = _b64u(hmac.new(secret.encode("utf-8"), signing_in, hashlib.sha256).digest())
+    return f"{h_seg}.{p_seg}.{sig}"
+
+
+class IntellegoV2V3TestSuite(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import v2_v3
+
+        cls.v2_v3 = v2_v3
+        cls._prev_mock = os.environ.get("INTELLEGO_MOCK_LLM")
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
+        cls._orig_provider = agent.ACTIVE_PROVIDER
+        cls._orig_model = agent.MODEL_NAME
+        cls._orig_url = agent.API_URL
+        cls._orig_key = agent.NEMOTRON_API_KEY
+        cls.client = TestClient(main.app, raise_server_exceptions=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._prev_mock is None:
+            os.environ.pop("INTELLEGO_MOCK_LLM", None)
+        else:
+            os.environ["INTELLEGO_MOCK_LLM"] = cls._prev_mock
+        agent.ACTIVE_PROVIDER = cls._orig_provider
+        agent.MODEL_NAME = cls._orig_model
+        agent.API_URL = cls._orig_url
+        agent.NEMOTRON_API_KEY = cls._orig_key
+        cls.v2_v3.RUNTIME_PROVIDER_KEYS.clear()
+
+    def setUp(self):
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
+        agent.ACTIVE_PROVIDER = "nemotron"
+        agent.MODEL_NAME = self._orig_model
+        agent.API_URL = self._orig_url
+        agent.NEMOTRON_API_KEY = self._orig_key
+        self.v2_v3.RUNTIME_PROVIDER_KEYS.clear()
+
+        self.test_dir = tempfile.mkdtemp(prefix="intellego_v2v3_ws_")
+        with open(os.path.join(self.test_dir, "calc.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "class Calculator:\n"
+                "    def add(self, a: int, b: int) -> int:\n"
+                "        return a + b\n\n"
+                "def multiply(x: int, y: int) -> int:\n"
+                "    return x * y\n\n"
+                "def unused_orphan_helper() -> str:\n"
+                "    return 'never_called'\n"
+            )
+        with open(os.path.join(self.test_dir, "consumer.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "from calc import Calculator, multiply\n\n"
+                "def compute_total(a: int, b: int) -> int:\n"
+                "    c = Calculator()\n"
+                "    return c.add(a, multiply(a, b))\n"
+            )
+
+    def tearDown(self):
+        self.client.post("/workspace/close")
+        agent.ACTIVE_PROVIDER = "nemotron"
+        agent.MODEL_NAME = self._orig_model
+        agent.API_URL = self._orig_url
+        agent.NEMOTRON_API_KEY = self._orig_key
+        self.v2_v3.RUNTIME_PROVIDER_KEYS.clear()
+        os.environ["INTELLEGO_MOCK_LLM"] = "1"
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _collect_ws_chat(self, payload: dict) -> list:
+        frames = []
+        with self.client.websocket_connect("/chat/stream") as ws:
+            ws.send_json(payload)
+            while True:
+                try:
+                    frames.append(ws.receive_json())
+                except Exception:
+                    break
+        return frames
+
+    def test_39_v2_multi_agent_runtime_and_skills_system(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        ag_res = self.client.get("/agents").json()
+        self.assertTrue(ag_res["success"])
+        agent_ids = [a["id"] for a in ag_res["data"]["agents"]]
+        self.assertEqual(
+            agent_ids,
+            ["planner", "architect", "debugger", "security_auditor", "tester", "documenter", "coder", "reviewer"],
+        )
+
+        sk_res = self.client.get("/skills").json()
+        self.assertTrue(sk_res["success"])
+        slashes = {s["slash"] for s in sk_res["data"]["skills"]}
+        for expected in ("/architect", "/reviewer", "/security", "/tester", "/debugger", "/documenter", "/explain", "/commit"):
+            self.assertIn(expected, slashes)
+
+        # /architect routes through planner -> architect -> coder -> reviewer
+        arch_frames = self._collect_ws_chat({"message": "/architect review calc boundaries"})
+        arch_stages = [f["stage"] for f in arch_frames if f.get("type") == "stage"]
+        self.assertEqual(arch_stages, ["planner", "architect", "coder", "reviewer"])
+        arch_text = "".join(f.get("token", "") for f in arch_frames if f.get("type") == "token")
+        self.assertIn("Architect Blueprint", arch_text)
+
+        # /tester calc.py generates a preview for tests/test_calc.py without touching disk
+        test_frames = self._collect_ws_chat({"message": "/tester calc.py"})
+        test_stages = [f["stage"] for f in test_frames if f.get("type") == "stage"]
+        self.assertEqual(test_stages, ["planner", "tester", "coder", "reviewer"])
+        prev_frames = [f for f in test_frames if f.get("type") == "previews"]
+        self.assertEqual(len(prev_frames), 1)
+        self.assertEqual(prev_frames[0]["previews"][0]["filePath"], "tests/test_calc.py")
+        self.assertFalse(os.path.exists(os.path.join(self.test_dir, "tests", "test_calc.py")))
+
+        # Full Multi-Agent Swarm mode with bug keyword traverses all 7 active nodes
+        full_frames = self._collect_ws_chat({"message": "trace bug in compute_total", "agentMode": "full"})
+        full_stages = [f["stage"] for f in full_frames if f.get("type") == "stage"]
+        self.assertEqual(
+            full_stages,
+            ["planner", "architect", "debugger", "security_auditor", "tester", "documenter", "coder", "reviewer"],
+        )
+
+    def test_40_v2_security_analysis_and_secret_redaction(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        vuln_path = os.path.join(self.test_dir, "vuln_sample.py")
+        fake_secret = "sk-ant-" + ("A1b2C3d4E5" * 3)
+        with open(vuln_path, "w", encoding="utf-8") as f:
+            f.write(
+                "import pickle\nimport subprocess\n\n"
+                f'LEAKED = "{fake_secret}"\n'
+                "def bad_sql(cursor, uid):\n"
+                '    cursor.execute(f"SELECT * FROM users WHERE id = {uid}")\n'
+                "def bad_cmd(arg):\n"
+                "    subprocess.run(arg, shell=True)\n"
+                "    eval(arg)\n"
+                "    pickle.loads(b'123')\n"
+            )
+
+        scan_resp = self.client.post("/security/scan", json={})
+        self.assertEqual(scan_resp.status_code, 200)
+        body = scan_resp.json()
+        self.assertTrue(body["success"])
+        categories = {f["category"] for f in body["data"]["findings"]}
+        for cat in ("hardcoded-secret", "sql-injection", "command-injection", "code-injection", "insecure-deserialization"):
+            self.assertIn(cat, categories)
+        # Ensure raw leaked key never appears in returned scan JSON
+        self.assertNotIn(fake_secret, json.dumps(body))
+
+        # Path traversal subpath must return 403 PATH_TRAVERSAL_DENIED
+        esc = self.client.post("/security/scan", json={"subpath": "../../outside"})
+        self.assertEqual(esc.status_code, 403)
+        self.assertEqual(esc.json()["error"]["code"], "PATH_TRAVERSAL_DENIED")
+
+    def test_41_v2_testing_automation_preview_gate_and_env_scrubbing(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        gen_resp = self.client.post("/testing/generate", json={"targetFile": "calc.py"}).json()
+        self.assertTrue(gen_resp["success"])
+        self.assertEqual(gen_resp["data"]["testFile"], "tests/test_calc.py")
+        pid = gen_resp["data"]["preview"]["id"]
+        disk_test = os.path.join(self.test_dir, "tests", "test_calc.py")
+        self.assertFalse(os.path.exists(disk_test))
+
+        # Apply preview to create real test file
+        self.assertTrue(self.client.post("/edit/apply", json={"previewId": pid}).json()["success"])
+        self.assertTrue(os.path.exists(disk_test))
+
+        # Unapproved test run rejected
+        unapp = self.client.post("/testing/run", json={"runner": "unittest", "approved": False})
+        self.assertEqual(unapp.status_code, 400)
+        self.assertEqual(unapp.json()["error"]["code"], "APPROVAL_REQUIRED")
+
+        # Option-flag injection and path traversal rejected
+        flag_inj = self.client.post("/testing/run", json={"runner": "unittest", "target": "--verbose", "approved": True})
+        self.assertEqual(flag_inj.status_code, 400)
+        trav = self.client.post("/testing/run", json={"runner": "unittest", "target": "../outside.py", "approved": True})
+        self.assertEqual(trav.status_code, 403)
+
+        # Plant env-exfiltration probe test to prove API keys are scrubbed from child process
+        probe_path = os.path.join(self.test_dir, "test_env_probe.py")
+        with open(probe_path, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, unittest\n"
+                "class Probe(unittest.TestCase):\n"
+                "    def test_no_leaked_keys(self):\n"
+                "        self.assertIsNone(os.environ.get('NEMOTRON_API_KEY'))\n"
+                "        self.assertIsNone(os.environ.get('OPENAI_API_KEY'))\n"
+            )
+        prev_oai = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "sk-proj-supersecretkey1234567890"
+        try:
+            run_res = self.client.post(
+                "/testing/run",
+                json={"runner": "unittest", "target": "test_env_probe.py", "approved": True},
+            ).json()
+            self.assertTrue(run_res["success"])
+            self.assertTrue(run_res["data"]["passed"], run_res["data"]["output"])
+        finally:
+            if prev_oai is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = prev_oai
+
+    def test_42_v2_multifile_refactoring_rename_extract_and_dead_code(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        # Invalid identifier / keyword rename rejected
+        for bad_new in ("123invalid", "class", "Calculator"):
+            bad = self.client.post(
+                "/refactor/preview",
+                json={"operation": "rename_symbol", "oldName": "Calculator", "newName": bad_new},
+            )
+            self.assertEqual(bad.status_code, 400)
+
+        # Dead-code scan finds unused_orphan_helper but NOT Calculator or multiply
+        dead_res = self.client.post("/refactor/preview", json={"operation": "dead_code_scan"}).json()
+        self.assertTrue(dead_res["success"])
+        dead_names = {c["name"] for c in dead_res["data"]["candidates"]}
+        self.assertIn("unused_orphan_helper", dead_names)
+        self.assertNotIn("Calculator", dead_names)
+        self.assertNotIn("multiply", dead_names)
+
+        # Multi-file rename_symbol across calc.py + consumer.py (preview-only)
+        ren_res = self.client.post(
+            "/refactor/preview",
+            json={"operation": "rename_symbol", "oldName": "Calculator", "newName": "MathEngine"},
+        ).json()
+        self.assertTrue(ren_res["success"])
+        self.assertEqual(ren_res["data"]["affectedFileCount"], 2)
+        with open(os.path.join(self.test_dir, "calc.py"), "r", encoding="utf-8") as f:
+            self.assertIn("class Calculator:", f.read())
+        for prev in ren_res["data"]["previews"]:
+            self.assertTrue(self.client.post("/edit/apply", json={"previewId": prev["id"]}).json()["success"])
+        with open(os.path.join(self.test_dir, "consumer.py"), "r", encoding="utf-8") as f:
+            self.assertIn("MathEngine", f.read())
+
+        # Extract module: move multiply from calc.py -> math_ops.py
+        ext_res = self.client.post(
+            "/refactor/preview",
+            json={
+                "operation": "extract_module",
+                "sourceFile": "calc.py",
+                "targetFile": "math_ops.py",
+                "symbolName": "multiply",
+            },
+        ).json()
+        self.assertTrue(ext_res["success"])
+        self.assertEqual(ext_res["data"]["affectedFileCount"], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.test_dir, "math_ops.py")))
+        for prev in ext_res["data"]["previews"]:
+            self.assertTrue(self.client.post("/edit/apply", json={"previewId": prev["id"]}).json()["success"])
+        self.assertTrue(os.path.exists(os.path.join(self.test_dir, "math_ops.py")))
+        with open(os.path.join(self.test_dir, "calc.py"), "r", encoding="utf-8") as f:
+            self.assertIn("from math_ops import multiply", f.read())
+
+    def test_43_v2_plugin_sdk_empty_repo_scaffold_and_advanced_docs(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        # Reject ReDoS regex and built-in skill override
+        redos_resp = self.client.post(
+            "/plugins/register",
+            json={
+                "manifest": {
+                    "id": "evil-redos",
+                    "name": "Evil ReDoS",
+                    "version": "1.0.0",
+                    "securityRules": [{"pattern": "(a+)+$", "severity": "high"}],
+                }
+            },
+        )
+        self.assertEqual(redos_resp.status_code, 400)
+
+        override_resp = self.client.post(
+            "/plugins/register",
+            json={
+                "manifest": {
+                    "id": "override-attempt",
+                    "name": "Override",
+                    "version": "1.0.0",
+                    "skills": [{"slash": "/security", "agent": "security_auditor"}],
+                }
+            },
+        )
+        self.assertEqual(override_resp.status_code, 400)
+
+        # Register valid plugin with custom skill + custom security rule
+        reg_resp = self.client.post(
+            "/plugins/register",
+            json={
+                "manifest": {
+                    "id": "acme-rules",
+                    "name": "Acme Policy Kit",
+                    "version": "1.2.0",
+                    "skills": [{"slash": "/perf", "name": "Perf Audit", "agent": "architect"}],
+                    "securityRules": [
+                        {
+                            "id": "ACME-001",
+                            "pattern": "FORBIDDEN_LEGACY_CALL\\(",
+                            "severity": "high",
+                            "category": "legacy-api",
+                            "cwe": "CWE-477",
+                        }
+                    ],
+                }
+            },
+        )
+        self.assertEqual(reg_resp.status_code, 200)
+        self.assertIn("/perf", {s["slash"] for s in self.client.get("/skills").json()["data"]["skills"]})
+
+        with open(os.path.join(self.test_dir, "legacy.py"), "w", encoding="utf-8") as f:
+            f.write("FORBIDDEN_LEGACY_CALL()\n")
+        sc = self.client.post("/security/scan", json={"subpath": "legacy.py"}).json()
+        self.assertTrue(any(f["ruleId"] == "ACME-001" for f in sc["data"]["findings"]))
+
+        self.assertTrue(self.client.delete("/plugins/acme-rules").json()["success"])
+
+        # Advanced docs: API_SPEC.md, DIAGRAMS.md, MIGRATION_GUIDE.md (preview-only)
+        with open(os.path.join(self.test_dir, "api.py"), "w", encoding="utf-8") as f:
+            f.write('from fastapi import FastAPI\napp = FastAPI()\n@app.get("/items")\ndef items():\n    return []\n')
+        self.client.post("/workspace/index")
+
+        for doc_target, expected_snippet in (
+            ("API_SPEC.md", "/items"),
+            ("DIAGRAMS.md", "flowchart LR"),
+            ("MIGRATION_GUIDE.md", "Upgrade Checklist"),
+        ):
+            d_res = self.client.post("/docs/generate", json={"target": doc_target}).json()
+            self.assertTrue(d_res["success"])
+            self.assertIn(expected_snippet, d_res["data"]["proposed_content"])
+            self.assertFalse(os.path.exists(os.path.join(self.test_dir, doc_target)))
+
+        # Empty-repo project generation (preview-only)
+        empty_dir = tempfile.mkdtemp(prefix="intellego_empty_repo_")
+        try:
+            self.client.post("/workspace/open", json={"path": empty_dir})
+            gen = self.client.post(
+                "/project/generate",
+                json={"template": "python-fastapi", "projectName": " BillingAPI "},
+            ).json()
+            self.assertTrue(gen["success"])
+            self.assertTrue(gen["data"]["isEmptyRepo"])
+            self.assertGreaterEqual(gen["data"]["fileCount"], 5)
+            self.assertFalse(os.path.exists(os.path.join(empty_dir, "src", "app.py")))
+        finally:
+            self.client.post("/workspace/close")
+            shutil.rmtree(empty_dir, ignore_errors=True)
+
+    def test_44_v3_multi_provider_llm_adapters_and_secret_safety(self):
+        prov_res = self.client.get("/providers").json()
+        self.assertTrue(prov_res["success"])
+        prov_ids = {p["id"] for p in prov_res["data"]["providers"]}
+        self.assertEqual(prov_ids, {"nemotron", "openai", "anthropic", "google", "ollama"})
+
+        bad_cfg = self.client.post("/config", json={"provider": "unknown-llm"})
+        self.assertEqual(bad_cfg.status_code, 400)
+        self.assertEqual(bad_cfg.json()["error"]["code"], "INVALID_PROVIDER")
+
+        # Configure Anthropic key and verify it NEVER leaks in GET /config or GET /providers
+        fake_ant_key = "sk-ant-secret-provider-test-999999"
+        cfg_ant = self.client.post(
+            "/config",
+            json={"provider": "anthropic", "apiKey": fake_ant_key},
+        ).json()
+        self.assertTrue(cfg_ant["success"])
+        self.assertEqual(cfg_ant["data"]["provider"], "anthropic")
+        self.assertTrue(cfg_ant["data"]["hasApiKey"])
+        self.assertNotIn(fake_ant_key, json.dumps(self.client.get("/config").json()))
+        self.assertNotIn(fake_ant_key, json.dumps(self.client.get("/providers").json()))
+
+        # Test OpenAI, Anthropic, Google, and Ollama wire formats via mocked AsyncClient
+        captured_calls = []
+
+        class _FakeJsonResp:
+            def __init__(self, status_code: int, payload: dict):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._payload
+
+        class _FakeProviderClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                captured_calls.append({"url": url, "headers": dict(headers or {}), "json": dict(json or {})})
+                if "anthropic" in url:
+                    return _FakeJsonResp(200, {"content": [{"type": "text", "text": "Anthropic OK"}]})
+                if "generativelanguage" in url:
+                    return _FakeJsonResp(200, {"candidates": [{"content": {"parts": [{"text": "Gemini OK"}]}}]})
+                return _FakeJsonResp(200, {"choices": [{"message": {"content": "OpenAI/Ollama OK"}}]})
+
+        msgs = [
+            {"role": "system", "content": "System rule"},
+            {"role": "user", "content": "Ping"},
+        ]
+        with patch("agent.httpx.AsyncClient", _FakeProviderClient):
+            # Anthropic
+            out_ant = asyncio.run(agent._call_active_llm_chat(msgs))
+            self.assertEqual(out_ant, "Anthropic OK")
+            self.assertEqual(captured_calls[-1]["headers"]["x-api-key"], fake_ant_key)
+            self.assertEqual(captured_calls[-1]["json"]["system"], "System rule")
+
+            # Google Gemini (key must be in x-goog-api-key header, NEVER in URL)
+            self.client.post("/config", json={"provider": "google", "apiKey": "AIzaSyFakeGoogleKey1234567890"})
+            out_goog = asyncio.run(agent._call_active_llm_chat(msgs))
+            self.assertEqual(out_goog, "Gemini OK")
+            self.assertNotIn("AIzaSy", captured_calls[-1]["url"])
+            self.assertEqual(captured_calls[-1]["headers"]["x-goog-api-key"], "AIzaSyFakeGoogleKey1234567890")
+
+            # Ollama (keyless loopback)
+            self.client.post("/config", json={"provider": "ollama"})
+            out_oll = asyncio.run(agent._call_active_llm_chat(msgs))
+            self.assertEqual(out_oll, "OpenAI/Ollama OK")
+            self.assertIn("127.0.0.1:11434", captured_calls[-1]["url"])
+
+    def test_45_v3_team_memory_sync_integrity_conflicts_and_ssrf(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/memory", json={"key": "arch_style", "category": "architecture", "value": "hexagonal"})
+
+        exp = self.client.get("/memory/sync/export?signingSecret=team-hmac-secret").json()
+        self.assertTrue(exp["success"])
+        bundle = exp["data"]
+        self.assertEqual(bundle["itemCount"], 1)
+        self.assertIn("hmacSha256", bundle)
+
+        # Unapproved import rejected
+        unapp = self.client.post("/memory/sync/import", json={"bundle": bundle, "approved": False})
+        self.assertEqual(unapp.status_code, 400)
+        self.assertEqual(unapp.json()["error"]["code"], "APPROVAL_REQUIRED")
+
+        # Tampered bundle rejected
+        tampered = json.loads(json.dumps(bundle))
+        tampered["items"][0]["value"] = "corrupted"
+        bad_imp = self.client.post(
+            "/memory/sync/import",
+            json={"bundle": tampered, "signingSecret": "team-hmac-secret", "approved": True},
+        )
+        self.assertEqual(bad_imp.status_code, 400)
+        self.assertEqual(bad_imp.json()["error"]["code"], "SYNC_INTEGRITY_ERROR")
+
+        # Valid signed import into second workspace
+        second_ws = tempfile.mkdtemp(prefix="intellego_sync_ws2_")
+        try:
+            self.client.post("/workspace/open", json={"path": second_ws})
+            ok_imp = self.client.post(
+                "/memory/sync/import",
+                json={"bundle": bundle, "signingSecret": "team-hmac-secret", "approved": True},
+            ).json()
+            self.assertTrue(ok_imp["success"])
+            self.assertEqual(ok_imp["data"]["importedCount"], 1)
+            mem_items = self.client.get("/memory").json()["data"]["items"]
+            self.assertEqual(mem_items[0]["value"], "hexagonal")
+
+            # SSRF guard blocks metadata IP, private LAN IP, non-HTTPS remote URL, and file://
+            for unsafe_url in (
+                "http://169.254.169.254/latest/meta-data/",
+                "https://192.168.1.50/sync",
+                "http://example.com/insecure",
+                "file:///etc/passwd",
+            ):
+                ssrf = self.client.post(
+                    "/memory/sync/push",
+                    json={"endpointUrl": unsafe_url, "approved": True},
+                )
+                self.assertEqual(ssrf.status_code, 400, f"Expected 400 SSRF block for {unsafe_url}")
+                self.assertEqual(ssrf.json()["error"]["code"], "UNSAFE_SYNC_URL")
+        finally:
+            self.client.post("/workspace/close")
+            shutil.rmtree(second_ws, ignore_errors=True)
+
+    def test_46_v3_enterprise_governance_rbac_sso_jwt_and_audit_chain(self):
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        sso_secret = "enterprise-oidc-hs256-secret-key"
+        now_ts = int(time.time())
+
+        # 1. Reject alg=none attack & expired token
+        none_tok = _make_hs256_jwt({"alg": "none", "typ": "JWT"}, {"sub": "attacker", "role": "admin"}, sso_secret)
+        r_none = self.client.post("/governance/sso/verify", json={"token": none_tok, "secret": sso_secret})
+        self.assertEqual(r_none.status_code, 401)
+
+        exp_tok = _make_hs256_jwt(
+            {"alg": "HS256", "typ": "JWT"},
+            {"sub": "bob@corp", "role": "admin", "exp": now_ts - 60},
+            sso_secret,
+        )
+        r_exp = self.client.post("/governance/sso/verify", json={"token": exp_tok, "secret": sso_secret})
+        self.assertEqual(r_exp.status_code, 401)
+
+        # 2. Activate viewer seat via valid SSO JWT -> blocks apply, commit, test run, and policy escalation
+        viewer_tok = _make_hs256_jwt(
+            {"alg": "HS256", "typ": "JWT"},
+            {"sub": "auditor@corp", "role": "viewer", "iss": "https://sso.corp", "exp": now_ts + 600},
+            sso_secret,
+        )
+        r_view = self.client.post(
+            "/governance/sso/verify",
+            json={"token": viewer_tok, "secret": sso_secret, "expectedIssuer": "https://sso.corp"},
+        )
+        self.assertEqual(r_view.status_code, 200)
+        self.assertEqual(r_view.json()["data"]["role"], "viewer")
+
+        prev = self.client.post(
+            "/edit/preview",
+            json={"filePath": "calc.py", "proposedContent": "# viewer preview", "operation": "modify"},
+        ).json()
+        self.assertTrue(prev["success"])  # Preview allowed for viewer
+        apply_denied = self.client.post("/edit/apply", json={"previewId": prev["data"]["id"]})
+        self.assertEqual(apply_denied.status_code, 403)
+        self.assertEqual(apply_denied.json()["error"]["code"], "GOVERNANCE_ROLE_DENIED")
+
+        escalate_denied = self.client.post("/governance/policy", json={"activeRole": "admin"})
+        self.assertEqual(escalate_denied.status_code, 403)
+
+        # 3. Re-authenticate as admin via SSO, configure protectedGlobs, switch to developer
+        admin_tok = _make_hs256_jwt(
+            {"alg": "HS256", "typ": "JWT"},
+            {"sub": "lead@corp", "role": "admin", "exp": now_ts + 600},
+            sso_secret,
+        )
+        self.assertEqual(
+            self.client.post("/governance/sso/verify", json={"token": admin_tok, "secret": sso_secret}).status_code,
+            200,
+        )
+        pol_res = self.client.post(
+            "/governance/policy",
+            json={
+                "activeRole": "developer",
+                "activeActor": "dev@corp",
+                "protectedGlobs": ["*.lock"],
+                "ssoIssuer": "https://sso.corp",
+            },
+        )
+        self.assertEqual(pol_res.status_code, 200)
+
+        # Policy-pinned ssoIssuer cannot be bypassed by caller supplying forged expectedIssuer
+        forged_iss_tok = _make_hs256_jwt(
+            {"alg": "HS256", "typ": "JWT"},
+            {"sub": "mallory@evil", "role": "admin", "iss": "https://evil.idp", "exp": now_ts + 600},
+            sso_secret,
+        )
+        r_forged = self.client.post(
+            "/governance/sso/verify",
+            json={"token": forged_iss_tok, "secret": sso_secret, "expectedIssuer": "https://evil.idp"},
+        )
+        self.assertEqual(r_forged.status_code, 401)
+
+        lock_prev = self.client.post(
+            "/edit/preview",
+            json={"filePath": "deps.lock", "proposedContent": "locked", "operation": "create"},
+        ).json()
+        lock_apply = self.client.post("/edit/apply", json={"previewId": lock_prev["data"]["id"]})
+        self.assertEqual(lock_apply.status_code, 403)
+        self.assertEqual(lock_apply.json()["error"]["code"], "GOVERNANCE_PROTECTED_PATH")
+
+        # 4. Verify SHA-256 hash-chained audit trail & tamper detection
+        audit = self.client.get("/governance/audit").json()
+        self.assertTrue(audit["success"])
+        self.assertTrue(audit["data"]["chainValid"])
+        self.assertGreaterEqual(audit["data"]["total"], 3)
+
+        db_path = os.path.join(self.test_dir, ".intellego", "workspace.db")
+        conn = db.get_connection(db_path)
+        try:
+            conn.execute("UPDATE audit_logs SET detail = 'TAMPERED' WHERE seq = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        tampered_audit = self.client.get("/governance/audit").json()
+        self.assertFalse(tampered_audit["data"]["chainValid"])
+
+    def test_47_v3_analytics_cicd_integrations_ide_bridge_and_live_collab(self):
+        # Introduce a 2-file cycle (cycle_a.py <-> cycle_b.py) to test cycle detection in analytics
+        with open(os.path.join(self.test_dir, "cycle_a.py"), "w", encoding="utf-8") as f:
+            f.write("from cycle_b import fn_b\ndef fn_a():\n    return fn_b()\n")
+        with open(os.path.join(self.test_dir, "cycle_b.py"), "w", encoding="utf-8") as f:
+            f.write("from cycle_a import fn_a\ndef fn_b():\n    return fn_a()\n")
+
+        self.client.post("/workspace/open", json={"path": self.test_dir})
+        self.client.post("/workspace/index")
+
+        an = self.client.get("/analytics/dashboard").json()
+        self.assertTrue(an["success"])
+        self.assertGreaterEqual(an["data"]["totals"]["files"], 4)
+        self.assertGreaterEqual(an["data"]["totals"]["circularDependencyCount"], 1)
+
+        # CI/CD GitHub Actions workflow preview (never writes directly to disk)
+        cicd = self.client.post("/cicd/workflow/preview").json()
+        self.assertTrue(cicd["success"])
+        self.assertEqual(cicd["data"]["workflowPath"], ".github/workflows/intellego-ci.yml")
+        self.assertFalse(os.path.exists(os.path.join(self.test_dir, ".github", "workflows", "intellego-ci.yml")))
+
+        # Integration payloads for Jira, Linear, Slack, GitHub
+        for provider in ("jira", "linear", "slack", "github"):
+            pl = self.client.post(
+                "/integrations/payload",
+                json={"provider": provider, "title": "Audit", "summary": "Clean", "includeSecurityFindings": True},
+            ).json()
+            self.assertTrue(pl["success"], f"Failed payload build for {provider}")
+
+        # IDE Loopback Bridge & Companion artifacts on disk
+        ide_meta = self.client.get("/ide/companions").json()
+        self.assertTrue(ide_meta["success"])
+        self.assertTrue(ide_meta["data"]["loopbackOnly"])
+        repo_root = os.path.dirname(ENGINE_DIR)
+        for rel_artifact in (
+            "extensions/vscode/package.json",
+            "extensions/vscode/extension.js",
+            "extensions/neovim/intellego.lua",
+            "extensions/jetbrains/META-INF/plugin.xml",
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(repo_root, rel_artifact)), f"Missing {rel_artifact}")
+
+        ide_ctx = self.client.post(
+            "/ide/context",
+            json={"filePath": "calc.py", "symbolName": "multiply", "line": 5},
+        ).json()
+        self.assertTrue(ide_ctx["success"])
+        self.assertEqual(ide_ctx["data"]["focusedSymbol"]["name"], "multiply")
+        caller_names = {c["name"] for c in ide_ctx["data"]["callers"]}
+        self.assertIn("compute_total", caller_names)
+
+        # Live Collaboration WebSocket presence + SQLite review annotations
+        with self.client.websocket_connect("/collab/room") as ws_collab:
+            ws_collab.send_json({"displayName": "Alice", "role": "maintainer"})
+            joined_frame = ws_collab.receive_json()
+            self.assertEqual(joined_frame["type"], "presence")
+            self.assertEqual(joined_frame["event"], "joined")
+
+            ws_collab.send_json({"type": "cursor", "activeFile": "calc.py", "cursorLine": 3})
+            cursor_frame = ws_collab.receive_json()
+            self.assertEqual(cursor_frame["type"], "cursor")
+            self.assertEqual(cursor_frame["peer"]["cursorLine"], 3)
+
+            ann_res = self.client.post(
+                "/collab/annotations",
+                json={"author": "Alice", "targetPath": "calc.py", "line": 3, "content": "LGTM!"},
+            ).json()
+            self.assertTrue(ann_res["success"])
+            ann_broadcast = ws_collab.receive_json()
+            self.assertEqual(ann_broadcast["type"], "annotation_added")
+
+            res_ok = self.client.post(
+                "/collab/annotations/resolve",
+                json={"annotationId": ann_res["data"]["id"], "resolved": True},
+            ).json()
+            self.assertTrue(res_ok["success"])
+
+            # Path traversal outside workspace must return 403 PATH_TRAVERSAL_DENIED
+            trav_ann = self.client.post(
+                "/collab/annotations",
+                json={"author": "Alice", "targetPath": "../outside.py", "line": 1, "content": "bad"},
+            )
+            self.assertEqual(trav_ann.status_code, 403)
+            self.assertEqual(trav_ann.json()["error"]["code"], "PATH_TRAVERSAL_DENIED")
+
+        st = self.client.get("/collab/state?targetPath=calc.py").json()
+        self.assertTrue(st["success"])
+        self.assertEqual(st["data"]["peers"], [])  # Peer left cleanly on WS close
+        self.assertEqual(len(st["data"]["annotations"]), 1)
+        self.assertTrue(st["data"]["annotations"][0]["resolved"])
+
+
 if __name__ == "__main__":
     unittest.main()

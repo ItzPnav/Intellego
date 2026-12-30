@@ -10,7 +10,7 @@ Welcome to the Obsidian memory space for **Intellego**. This folder is the centr
 Intellego is a native desktop AI software-engineering platform designed to run locally on a developer's machine. It consists of:
 *   **Frontend:** Electron shell + React/Vite renderer.
 *   **Backend Engine:** FastAPI local python server sidecar binding strictly to `127.0.0.1`.
-*   **Orchestration:** A LangGraph-orchestrated Planner → Coder → Reviewer agent chain backed by NVIDIA Nemotron (Build API).
+*   **Orchestration:** An 8-node LangGraph-orchestrated Multi-Agent Runtime (`Planner`, `Architect`, `Debugger`, `Security Auditor`, `Tester`, `Documenter`, `Coder`, `Reviewer`) with slash skills, Plugin SDK, and Multi-Provider LLM support (NVIDIA Nemotron default, OpenAI, Anthropic, Google Gemini, Ollama).
 
 ### Why It Matters
 Unlike modern coding assistants that re-read and re-embed entire codebases on every interaction (resulting in high token consumption and stateless contexts), Intellego maintains a persistent, continuously-updated **Semantic Knowledge Graph** of the repository using a local **Repository Intelligence Engine (RIE)** and SQLite database. This drastically reduces token overhead and enables deep architectural understanding.

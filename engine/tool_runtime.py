@@ -1,5 +1,6 @@
 import difflib
 import os
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
@@ -57,10 +58,27 @@ _BINARY_EXTS: Set[str] = {
 
 def _resolve_candidate_path(abs_root: str, target_path: str) -> str:
     clean_target = str(target_path).strip()
-    if clean_target.startswith("\\\\") or clean_target.startswith("//"):
+    if "\x00" in clean_target:
+        raise ValueError(
+            f"Path traversal detected: null byte in path '{target_path}'."
+        )
+    decoded_target = urllib.parse.unquote(clean_target)
+    if "\x00" in decoded_target:
+        raise ValueError(
+            f"Path traversal detected: encoded null byte in path '{target_path}'."
+        )
+    if (
+        clean_target.startswith("\\\\")
+        or clean_target.startswith("//")
+        or decoded_target.startswith("\\\\")
+        or decoded_target.startswith("//")
+    ):
         raise ValueError(
             f"Path traversal detected: UNC/network path '{target_path}' is outside workspace root."
         )
+    if "%" in clean_target and decoded_target != clean_target:
+        decoded_cand = _resolve_candidate_path(abs_root, decoded_target)
+        _assert_within_root(abs_root, decoded_cand, target_path, abs_root)
 
     is_absolute_drive = os.path.isabs(clean_target) and (
         len(clean_target) >= 2 and clean_target[1] == ":"

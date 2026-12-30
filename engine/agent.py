@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import posixpath
 import re
+import subprocess
 from typing import Any, AsyncGenerator, Dict, List, Optional, TypedDict
 
 import httpx
@@ -9,13 +11,27 @@ from dotenv import find_dotenv, load_dotenv
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
+import database as db
 import tool_runtime
+import v2_v3
 
 load_dotenv(find_dotenv())
 
+ACTIVE_PROVIDER = os.getenv("INTELLEGO_LLM_PROVIDER", "nemotron")
 NEMOTRON_API_KEY = os.getenv("NEMOTRON_API_KEY") or os.getenv("NVIDIA_API_KEY") or ""
 API_URL = os.getenv("NVIDIA_API_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
 MODEL_NAME = os.getenv("NEMOTRON_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+
+AGENT_ROLES: List[Dict[str, Any]] = [
+    {"id": "planner", "name": "Planner", "tier": "V1/Core", "role": "Query decomposition, skill routing, and workspace search."},
+    {"id": "architect", "name": "Architect", "tier": "V2/Advanced", "role": "Module boundary design, dependency topology, and Mermaid blueprints."},
+    {"id": "debugger", "name": "Debugger", "tier": "V2/Advanced", "role": "Stack-trace localization and 1-hop caller/callee root-cause tracing."},
+    {"id": "security_auditor", "name": "Security Auditor", "tier": "V2/Advanced", "role": "Static SAST, secret leak detection, CWE classification, and remediation."},
+    {"id": "tester", "name": "Tester", "tier": "V2/Advanced", "role": "AST-grounded unit/regression test suite design and preview generation."},
+    {"id": "documenter", "name": "Documenter", "tier": "V2/Advanced", "role": "OpenAPI specs, sequence/Mermaid diagrams, migration notes, and commit synthesis."},
+    {"id": "coder", "name": "Coder", "tier": "V1/Core", "role": "Solution synthesis and workspace-contained <proposed_change> generation."},
+    {"id": "reviewer", "name": "Reviewer", "tier": "V1/Core", "role": "Containment verification, secret sanitization, and bounded revision gate."},
+]
 
 MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 0.5
@@ -55,12 +71,20 @@ class NemotronAPIError(Exception):
         self.status_code = status_code
 
 
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     messages: List[Dict[str, str]]
     user_query: str
+    effective_query: str
     context_text: str
     context_meta: Dict[str, Any]
     root_path: Optional[str]
+    db_path: Optional[str]
+    workspace_id: Optional[str]
+    agent_mode: str
+    active_skill: Optional[Dict[str, Any]]
+    target_specialists: List[str]
+    completed_specialists: List[str]
+    specialist_notes: Dict[str, str]
     plan: str
     code_draft: str
     review_verdict: str
@@ -98,39 +122,39 @@ def clean_agent_response(text: str) -> str:
     return cleaned.strip()
 
 
-def _get_effective_api_key() -> str:
-    key = (NEMOTRON_API_KEY or "").strip()
-    if not key or key == "your_nvidia_nemotron_api_key_here":
-        return ""
-    return key
+def _get_effective_api_key(provider: Optional[str] = None) -> str:
+    pid = v2_v3.normalize_provider_id(provider or ACTIVE_PROVIDER)
+    if pid == "nemotron":
+        key = (NEMOTRON_API_KEY or "").strip()
+        if key and key != "your_nvidia_nemotron_api_key_here":
+            return key
+    return v2_v3.get_provider_api_key(pid, nemotron_fallback=NEMOTRON_API_KEY)
 
 
 def _is_mock_mode() -> bool:
     if os.getenv("INTELLEGO_MOCK_LLM") == "1":
         return True
-    return not bool(_get_effective_api_key())
+    pid = v2_v3.normalize_provider_id(ACTIVE_PROVIDER)
+    if pid == "ollama":
+        return os.getenv("INTELLEGO_MOCK_LLM") != "0" and os.getenv("OLLAMA_LIVE") != "1"
+    return not bool(_get_effective_api_key(pid))
 
 
 def _sanitize_secrets(text: str) -> str:
-    """Redact any accidental NVIDIA/Nemotron key occurrences from output text."""
+    """Redact any accidental provider API key occurrences from output text."""
     if not text:
         return text
-    sanitized = re.sub(r"nvapi-[A-Za-z0-9_-]{12,}", "[REDACTED_API_KEY]", text)
-    key = _get_effective_api_key()
-    if key and len(key) >= 8 and key in sanitized:
-        sanitized = sanitized.replace(key, "[REDACTED_API_KEY]")
-    return sanitized
+    key = (NEMOTRON_API_KEY or "").strip()
+    extras = [key] if key and key != "your_nvidia_nemotron_api_key_here" else []
+    return v2_v3.redact_all_secrets(text, extras)
 
 
 def _has_secret_leak(text: str) -> bool:
     if not text:
         return False
-    if re.search(r"nvapi-[A-Za-z0-9_-]{12,}", text):
-        return True
-    key = _get_effective_api_key()
-    if key and len(key) >= 8 and key in text:
-        return True
-    return False
+    key = (NEMOTRON_API_KEY or "").strip()
+    extras = [key] if key and key != "your_nvidia_nemotron_api_key_here" else []
+    return v2_v3.has_any_secret_leak(text, extras)
 
 
 async def _emit_stage(config: Optional[RunnableConfig], stage: str, detail: str) -> None:
@@ -390,6 +414,34 @@ async def _call_nemotron_chat(
     )
 
 
+async def _call_active_llm_chat(
+    messages: List[Dict[str, str]],
+    temperature: float = 0.2,
+    max_tokens: int = 2048,
+) -> str:
+    """Dispatch chat completion through the configured V3 Multi-Provider adapter."""
+    pid = v2_v3.normalize_provider_id(ACTIVE_PROVIDER)
+    if pid == "nemotron":
+        return await _call_nemotron_chat(
+            messages, temperature=temperature, max_tokens=max_tokens
+        )
+    return await v2_v3.call_external_provider_chat(
+        provider=pid,
+        model=MODEL_NAME,
+        api_base=API_URL,
+        api_key=_get_effective_api_key(pid),
+        messages=messages,
+        error_cls=NemotronAPIError,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        max_retries=MAX_RETRIES,
+        backoff_base=RETRY_BACKOFF_BASE,
+        timeout_seconds=REQUEST_TIMEOUT_SECONDS,
+        http_client_cls=httpx.AsyncClient,
+        sleep_fn=asyncio.sleep,
+    )
+
+
 async def planner_node(
     state: AgentState, config: Optional[RunnableConfig] = None
 ) -> Dict[str, Any]:
@@ -402,10 +454,39 @@ async def planner_node(
     context_text = state.get("context_text", "")
     context_meta = state.get("context_meta") or {}
     root_path = state.get("root_path")
+    db_path = state.get("db_path")
+    workspace_id = state.get("workspace_id")
+    agent_mode = (state.get("agent_mode") or "core").strip().lower()
+
+    conn = None
+    try:
+        if db_path and os.path.isfile(db_path):
+            conn = db.get_connection(db_path)
+        skill_info = v2_v3.parse_skill_invocation(
+            user_query, root_path=root_path, conn=conn, workspace_id=workspace_id
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    effective_query = skill_info["cleanQuery"] or user_query
+    active_skill = skill_info["skill"]
+    target_specialists: List[str] = []
+    if skill_info["invoked"]:
+        target_specialists = list(skill_info["specialists"])
+    elif agent_mode == "full":
+        target_specialists = ["architect", "security_auditor", "tester", "documenter"]
+        if any(w in user_query.lower() for w in ("bug", "error", "traceback", "exception", "crash", "debug")):
+            target_specialists.insert(1, "debugger")
+    elif agent_mode in v2_v3._ALLOWED_SPECIALISTS:
+        target_specialists = [agent_mode]
 
     search_hits: List[Dict[str, Any]] = []
     if root_path and os.path.isdir(root_path):
-        for term in _extract_search_terms(user_query):
+        for term in _extract_search_terms(effective_query):
             try:
                 hits = tool_runtime.search_workspace(root_path, term, max_results=4)
                 for h in hits:
@@ -422,38 +503,62 @@ async def planner_node(
             f"- {h['filePath']}:{h['line']}: {h['snippet']}" for h in search_hits[:6]
         )
 
+    base_updates: Dict[str, Any] = {
+        "effective_query": effective_query,
+        "active_skill": active_skill,
+        "target_specialists": target_specialists,
+        "completed_specialists": [],
+        "specialist_notes": dict(state.get("specialist_notes") or {}),
+    }
+
     if _is_mock_mode():
         sym_count = context_meta.get("matched_symbol_count", 0)
         mem_count = context_meta.get("memory_count", 0)
         degraded = bool(context_meta.get("degraded", False))
-        edit_intent = _has_edit_intent(user_query)
-        target_file = _extract_target_filename(user_query) if edit_intent else None
+        edit_intent = _has_edit_intent(effective_query)
+        target_file = _extract_target_filename(effective_query) if edit_intent else None
         action_desc = (
             f"Propose workspace-contained edit for `{target_file}` via <proposed_change>."
             if edit_intent
             else "Answer user query directly using Knowledge Graph and Project Memory context."
         )
         plan_lines = [
-            f"1. Query Goal: {user_query.strip() or 'General inquiry'}",
+            f"1. Query Goal: {effective_query.strip() or 'General inquiry'}",
             f"2. Context Retrieved: {sym_count} symbols, {mem_count} memory entries (degraded={degraded})",
             f"3. Action Strategy: {action_desc}",
         ]
+        if active_skill:
+            plan_lines.append(
+                f"4. Active Skill: {active_skill['slash']} -> specialist(s): {', '.join(target_specialists)}"
+            )
+        elif target_specialists:
+            plan_lines.append(f"4. Multi-Agent Pipeline: {', '.join(target_specialists)}")
         if search_summary:
-            plan_lines.append(f"4. Workspace Search Matches:\n{search_summary}")
-        return {"plan": "\n".join(plan_lines)}
+            plan_lines.append(f"5. Workspace Search Matches:\n{search_summary}")
+        base_updates["plan"] = "\n".join(plan_lines)
+        return base_updates
+
+    skill_directive = ""
+    if active_skill:
+        skill_directive = (
+            f"\nActive Skill: {active_skill['slash']} ({active_skill['name']}) — {active_skill['description']}\n"
+        )
+        if active_skill.get("prompt"):
+            skill_directive += f"Skill Prompt Directive: {active_skill['prompt']}\n"
 
     planner_system = (
-        "You are the Planner node in Intellego's LangGraph runtime (Planner -> Coder -> Reviewer).\n"
+        "You are the Planner node in Intellego's LangGraph multi-agent runtime.\n"
         "Produce a concise, structured engineering plan (max 6 bullet points) based strictly on the "
         "Context Engine slice and workspace search hits.\n"
         "Do NOT write full file contents yet. Identify target relative file paths if edits are needed."
+        + skill_directive
     )
     planner_user = (
-        f"User Query:\n{user_query}\n\n"
+        f"User Query:\n{effective_query}\n\n"
         f"Context Engine Slice:\n{context_text or '(empty)'}\n\n"
         f"Workspace Search Hits:\n{search_summary or '(none)'}"
     )
-    plan_text = await _call_nemotron_chat(
+    plan_text = await _call_active_llm_chat(
         [
             {"role": "system", "content": planner_system},
             {"role": "user", "content": planner_user},
@@ -461,7 +566,286 @@ async def planner_node(
         temperature=0.1,
         max_tokens=512,
     )
-    return {"plan": plan_text.strip() or f"Analyze and answer: {user_query}"}
+    base_updates["plan"] = plan_text.strip() or f"Analyze and answer: {effective_query}"
+    return base_updates
+
+
+async def architect_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> Dict[str, Any]:
+    """V2 Specialist Node: Module boundary analysis, architecture blueprint & dependency topology."""
+    await _emit_stage(
+        config, "architect", "Architect: mapping module boundaries & dependency topology..."
+    )
+    query = state.get("effective_query") or state.get("user_query", "")
+    context_text = state.get("context_text", "")
+    done = list(state.get("completed_specialists") or []) + ["architect"]
+    notes = dict(state.get("specialist_notes") or {})
+
+    if _is_mock_mode():
+        sym_lines = [
+            ln.strip()
+            for ln in context_text.splitlines()
+            if ln.strip().startswith("- [")
+        ][:8]
+        sym_block = "\n".join(sym_lines) if sym_lines else "- Indexed workspace graph active."
+        notes["architect"] = (
+            f"### Architect Blueprint\n"
+            f"- **Focus:** {query}\n"
+            f"- **Graph Symbols Inspected:**\n{sym_block}\n"
+            f"- **Boundary Rule:** Keep transport, domain logic, and persistence isolated behind explicit contracts."
+        )
+        return {"completed_specialists": done, "specialist_notes": notes}
+
+    arch_text = await _call_active_llm_chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "You are Intellego's V2 Architect agent. Analyze module boundaries, symbol coupling, "
+                    "and architectural patterns from the Context Engine slice. Include a compact Mermaid diagram when helpful."
+                ),
+            },
+            {"role": "user", "content": f"Query: {query}\n\nContext:\n{context_text[:4000]}"},
+        ],
+        temperature=0.15,
+        max_tokens=700,
+    )
+    notes["architect"] = arch_text.strip()
+    return {"completed_specialists": done, "specialist_notes": notes}
+
+
+async def debugger_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> Dict[str, Any]:
+    """V2 Specialist Node: Error localization and 1-hop caller/callee root-cause trace."""
+    await _emit_stage(
+        config, "debugger", "Debugger: tracing call paths & localizing root cause..."
+    )
+    query = state.get("effective_query") or state.get("user_query", "")
+    root_path = state.get("root_path")
+    context_text = state.get("context_text", "")
+    done = list(state.get("completed_specialists") or []) + ["debugger"]
+    notes = dict(state.get("specialist_notes") or {})
+
+    hits: List[str] = []
+    if root_path and os.path.isdir(root_path):
+        for term in _extract_search_terms(query):
+            try:
+                for h in tool_runtime.search_workspace(root_path, term, max_results=4):
+                    hits.append(f"`{h['filePath']}:{h['line']}` — `{h['snippet']}`")
+            except Exception:
+                continue
+
+    if _is_mock_mode():
+        hit_str = "\n".join(f"- {x}" for x in hits[:5]) or "- No direct exception token hits; verify symbol inputs and boundary conditions."
+        notes["debugger"] = (
+            f"### Debugger Root-Cause Trace\n"
+            f"- **Symptom:** {query}\n"
+            f"- **Candidate Call Sites:**\n{hit_str}"
+        )
+        return {"completed_specialists": done, "specialist_notes": notes}
+
+    dbg_text = await _call_active_llm_chat(
+        [
+            {
+                "role": "system",
+                "content": "You are Intellego's V2 Debugger agent. Pinpoint root cause and affected symbol callers/callees concisely.",
+            },
+            {
+                "role": "user",
+                "content": f"Symptom: {query}\n\nSearch Hits:\n{chr(10).join(hits)}\n\nContext:\n{context_text[:3500]}",
+            },
+        ],
+        temperature=0.1,
+        max_tokens=600,
+    )
+    notes["debugger"] = dbg_text.strip()
+    return {"completed_specialists": done, "specialist_notes": notes}
+
+
+async def security_auditor_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> Dict[str, Any]:
+    """V2 Specialist Node: Deterministic SAST + secret scan & working-tree diff audit."""
+    await _emit_stage(
+        config, "security_auditor", "Security Auditor: running SAST, CWE & secret scan..."
+    )
+    root_path = state.get("root_path")
+    db_path = state.get("db_path")
+    workspace_id = state.get("workspace_id")
+    active_skill = state.get("active_skill") or {}
+    done = list(state.get("completed_specialists") or []) + ["security_auditor"]
+    notes = dict(state.get("specialist_notes") or {})
+
+    scan_report = {"scannedFiles": 0, "summary": {"total": 0, "critical": 0, "high": 0, "medium": 0, "low": 0}, "findings": []}
+    if root_path and os.path.isdir(root_path):
+        conn = None
+        try:
+            if db_path and os.path.isfile(db_path):
+                conn = db.get_connection(db_path)
+            scan_report = v2_v3.scan_workspace_security(
+                root_path, conn=conn, workspace_id=workspace_id, max_findings=25
+            )
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    diff_note = ""
+    if active_skill.get("slash") == "/reviewer" and root_path and os.path.isdir(root_path):
+        try:
+            res = subprocess.run(
+                ["git", "diff", "--stat", "HEAD", "--", ":^.intellego"],
+                cwd=root_path,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                diff_note = f"\n- **Working Tree Diff Stat:**\n```\n{res.stdout.strip()[:600]}\n```"
+        except Exception:
+            pass
+
+    summ = scan_report["summary"]
+    finding_lines = [
+        f"- **[{f['severity'].upper()} / {f['cwe']}]** `{f['filePath']}:{f['line']}` ({f['category']}): {f['remediation']}"
+        for f in scan_report["findings"][:8]
+    ]
+    findings_md = "\n".join(finding_lines) if finding_lines else "- Zero static security findings detected across scanned workspace files."
+
+    notes["security_auditor"] = (
+        f"### Security & Review Audit ({scan_report['scannedFiles']} file(s) scanned)\n"
+        f"- **Summary:** {summ['total']} total ({summ['critical']} critical, {summ['high']} high, {summ['medium']} medium, {summ['low']} low)"
+        f"{diff_note}\n"
+        f"{findings_md}"
+    )
+    return {"completed_specialists": done, "specialist_notes": notes}
+
+
+async def tester_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> Dict[str, Any]:
+    """V2 Specialist Node: Discover testable functions/classes and prepare unit test preview."""
+    await _emit_stage(
+        config, "tester", "Tester: analyzing AST signatures for automated unit tests..."
+    )
+    query = state.get("effective_query") or state.get("user_query", "")
+    root_path = state.get("root_path")
+    db_path = state.get("db_path")
+    workspace_id = state.get("workspace_id")
+    done = list(state.get("completed_specialists") or []) + ["tester"]
+    notes = dict(state.get("specialist_notes") or {})
+
+    candidate_file: Optional[str] = None
+    for m in _FILENAME_RE.finditer(query):
+        cand = m.group(1).strip().replace("\\", "/")
+        if not cand.startswith("."):
+            candidate_file = cand
+            break
+
+    symbols: List[Dict[str, Any]] = []
+    if db_path and workspace_id and os.path.isfile(db_path):
+        conn = None
+        try:
+            conn = db.get_connection(db_path)
+            symbols = db.get_symbols(conn, workspace_id)
+        except Exception:
+            symbols = []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not candidate_file and symbols:
+        for s in symbols:
+            fp = (s.get("file_path") or "").replace("\\", "/")
+            if fp.endswith((".py", ".js", ".ts")) and not os.path.basename(fp).startswith("test"):
+                candidate_file = fp
+                break
+
+    generated_block = ""
+    if root_path and candidate_file and os.path.isdir(root_path):
+        try:
+            abs_cand = tool_runtime.validate_workspace_path(root_path, candidate_file)
+            if os.path.isfile(abs_cand):
+                gen = v2_v3.generate_test_preview(root_path, candidate_file, symbols=symbols)
+                prev = gen["preview"]
+                # Remove temporary preview created during planning; Coder/Main creates the official preview from <proposed_change>
+                tool_runtime.pending_previews.pop(prev["id"], None)
+                generated_block = (
+                    f"\n<proposed_change file=\"{gen['testFile']}\">\n"
+                    f"{prev['proposed_content'].rstrip()}\n"
+                    f"</proposed_change>"
+                )
+                notes["tester_proposed_block"] = generated_block
+                notes["tester_target_file"] = gen["testFile"]
+        except Exception:
+            pass
+
+    notes["tester"] = (
+        f"### Testing Automation Plan\n"
+        f"- **Target Source:** `{candidate_file or 'workspace'}`\n"
+        f"- **Indexed Symbols Available:** {len(symbols)}\n"
+        f"- **Test Artifact:** `{notes.get('tester_target_file', 'unit test suite')}` queued for diff preview."
+    )
+    return {"completed_specialists": done, "specialist_notes": notes}
+
+
+async def documenter_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> Dict[str, Any]:
+    """V2 Specialist Node: Conventional Commit synthesis, API specs, and Mermaid documentation."""
+    await _emit_stage(
+        config, "documenter", "Documenter: synthesizing repository docs & git summary..."
+    )
+    root_path = state.get("root_path")
+    active_skill = state.get("active_skill") or {}
+    done = list(state.get("completed_specialists") or []) + ["documenter"]
+    notes = dict(state.get("specialist_notes") or {})
+
+    if active_skill.get("slash") == "/commit" and root_path and os.path.isdir(root_path):
+        changed_files: List[str] = []
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=root_path,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if st.returncode == 0:
+                for ln in st.stdout.splitlines():
+                    if len(ln) > 3:
+                        fp = ln[3:].strip().strip('"').replace("\\", "/")
+                        if not fp.startswith(".intellego"):
+                            changed_files.append(fp)
+        except Exception:
+            pass
+
+        scope = posixpath.dirname(changed_files[0]).split("/")[0] if changed_files and "/" in changed_files[0] else "workspace"
+        summary_target = ", ".join(os.path.basename(f) for f in changed_files[:3]) if changed_files else "repository state"
+        suggested = f"feat({scope}): update {summary_target}"
+        notes["documenter"] = (
+            f"### Conventional Commit Proposal\n"
+            f"- **Changed Files ({len(changed_files)}):** {', '.join(f'`{f}`' for f in changed_files[:8]) or 'clean working tree'}\n"
+            f"- **Suggested Commit Message:** `{suggested}`"
+        )
+        return {"completed_specialists": done, "specialist_notes": notes}
+
+    notes["documenter"] = (
+        "### Documentation Synthesis\n"
+        "- Available preview-gated targets via `POST /docs/generate`: `README.md`, `ARCHITECTURE.md`, `API_SPEC.md`, `DIAGRAMS.md`, `MIGRATION_GUIDE.md`."
+    )
+    return {"completed_specialists": done, "specialist_notes": notes}
 
 
 async def coder_node(
@@ -478,13 +862,22 @@ async def coder_node(
             config, "coder", "Coder: generating solution & proposed changes..."
         )
 
-    user_query = state.get("user_query", "")
+    user_query = state.get("effective_query") or state.get("user_query", "")
+    raw_user_query = state.get("user_query", "")
     context_text = state.get("context_text", "")
     context_meta = state.get("context_meta") or {}
     plan = state.get("plan", "")
     review_feedback = state.get("review_feedback", "")
     messages = state.get("messages") or []
     root_path = state.get("root_path")
+    specialist_notes = state.get("specialist_notes") or {}
+    active_skill = state.get("active_skill")
+
+    visible_notes = [
+        val for key, val in specialist_notes.items()
+        if not key.startswith("tester_") and val
+    ]
+    notes_markdown = "\n\n".join(visible_notes)
 
     # Read existing target file if it exists in the workspace
     target_filename = _extract_target_filename(user_query) if _has_edit_intent(user_query) else None
@@ -564,13 +957,25 @@ async def coder_node(
         else:
             sym_count = context_meta.get("matched_symbol_count", 0)
             mem_count = context_meta.get("memory_count", 0)
+            skill_banner = (
+                f"**Active Skill:** `{active_skill['slash']}` ({active_skill['name']})\n\n"
+                if active_skill
+                else ""
+            )
+            tester_block = specialist_notes.get("tester_proposed_block", "")
             draft = (
                 f"{header}"
-                f'Hello! You asked: *"{user_query}"*\n\n'
+                f"{skill_banner}"
+                f'Hello! You asked: *"{raw_user_query or user_query}"*\n\n'
                 f"Context Engine retrieved **{sym_count}** relevant symbols and **{mem_count}** project memory item(s)."
-                f"{degraded_note}\n\n"
-                f'Ask me to `"create <filename>"` (e.g., *create test.js*) to test the LangGraph → Diff Preview → Apply workflow!'
+                f"{degraded_note}"
             )
+            if notes_markdown:
+                draft += f"\n\n{notes_markdown}"
+            if tester_block:
+                draft += f"\n{tester_block}"
+            else:
+                draft += '\n\nAsk me to `"create <filename>"` (e.g., *create test.js*) to test the LangGraph → Diff Preview → Apply workflow!'
 
         return {
             "code_draft": draft,
@@ -611,6 +1016,8 @@ async def coder_node(
     )
     if existing_file_contexts:
         coder_system += "Existing Workspace Files Relevant to Request:\n" + "\n\n".join(existing_file_contexts) + "\n\n"
+    if notes_markdown:
+        coder_system += "Specialist Agent Findings:\n" + notes_markdown + "\n\n"
 
     coder_system += (
         "Strict Rules:\n"
@@ -632,7 +1039,7 @@ async def coder_node(
     if not recent_history or recent_history[-1].get("content") != user_query:
         recent_history.append({"role": "user", "content": user_query})
 
-    draft = await _call_nemotron_chat(
+    draft = await _call_active_llm_chat(
         [{"role": "system", "content": coder_system}] + recent_history,
         temperature=0.2,
         max_tokens=4096,
@@ -693,7 +1100,7 @@ async def reviewer_node(
             f"Plan:\n{state.get('plan', '')}\n\n"
             f"Draft:\n{draft[:6000]}"
         )
-        verdict_raw = await _call_nemotron_chat(
+        verdict_raw = await _call_active_llm_chat(
             [
                 {"role": "system", "content": reviewer_system},
                 {"role": "user", "content": reviewer_user},
@@ -737,6 +1144,15 @@ async def reviewer_node(
     }
 
 
+def _route_next_specialist_or_coder(state: AgentState) -> str:
+    targets = state.get("target_specialists") or []
+    completed = set(state.get("completed_specialists") or [])
+    for spec in targets:
+        if spec in v2_v3._ALLOWED_SPECIALISTS and spec not in completed:
+            return spec
+    return "coder"
+
+
 def _route_after_reviewer(state: AgentState) -> str:
     if state.get("approved", False):
         return END
@@ -744,14 +1160,31 @@ def _route_after_reviewer(state: AgentState) -> str:
 
 
 def build_agent_graph():
-    """Build and compile the Planner -> Coder -> Reviewer LangGraph StateGraph."""
+    """Build and compile the V2 Multi-Agent LangGraph StateGraph."""
     workflow = StateGraph(AgentState)
     workflow.add_node("planner", planner_node)
+    workflow.add_node("architect", architect_node)
+    workflow.add_node("debugger", debugger_node)
+    workflow.add_node("security_auditor", security_auditor_node)
+    workflow.add_node("tester", tester_node)
+    workflow.add_node("documenter", documenter_node)
     workflow.add_node("coder", coder_node)
     workflow.add_node("reviewer", reviewer_node)
 
+    specialist_targets = {
+        "architect": "architect",
+        "debugger": "debugger",
+        "security_auditor": "security_auditor",
+        "tester": "tester",
+        "documenter": "documenter",
+        "coder": "coder",
+    }
+
     workflow.set_entry_point("planner")
-    workflow.add_edge("planner", "coder")
+    workflow.add_conditional_edges("planner", _route_next_specialist_or_coder, specialist_targets)
+    for spec_name in ("architect", "debugger", "security_auditor", "tester", "documenter"):
+        workflow.add_conditional_edges(spec_name, _route_next_specialist_or_coder, specialist_targets)
+
     workflow.add_edge("coder", "reviewer")
     workflow.add_conditional_edges(
         "reviewer",
@@ -800,15 +1233,27 @@ async def stream_agent_run(
     messages: List[Dict[str, str]],
     context_bundle: Optional[Dict[str, Any]],
     root_path: Optional[str] = None,
+    agent_mode: str = "core",
+    db_path: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
-    """Execute LangGraph Planner -> Coder -> Reviewer and stream stage & approved token events."""
+    """Execute LangGraph Multi-Agent runtime and stream stage & approved token events."""
     bundle = context_bundle or {}
+    raw_query = _extract_user_query(messages or [])
     initial_state: AgentState = {
         "messages": list(messages or []),
-        "user_query": _extract_user_query(messages or []),
+        "user_query": raw_query,
+        "effective_query": raw_query,
         "context_text": str(bundle.get("context_text") or ""),
         "context_meta": _summarize_context_meta(bundle),
         "root_path": root_path,
+        "db_path": db_path,
+        "workspace_id": workspace_id,
+        "agent_mode": (agent_mode or "core").strip().lower(),
+        "active_skill": None,
+        "target_specialists": [],
+        "completed_specialists": [],
+        "specialist_notes": {},
         "plan": "",
         "code_draft": "",
         "review_verdict": "",
@@ -858,6 +1303,8 @@ async def stream_agent_run(
             "final_response": final_response,
             "proposed_changes": list(final_state.get("proposed_changes") or []),
             "plan": final_state.get("plan", ""),
+            "active_skill": final_state.get("active_skill"),
+            "completed_specialists": list(final_state.get("completed_specialists") or []),
             "review_verdict": final_state.get("review_verdict", "APPROVED"),
             "approved": bool(final_state.get("approved", True)),
             "revision_count": int(final_state.get("revision_count", 0)),

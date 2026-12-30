@@ -481,16 +481,27 @@ export async function popGitStash(ref = '', approved = false) {
   }
 }
 
+const ALLOWED_DOC_TARGETS = new Set([
+  'README.md',
+  'ARCHITECTURE.md',
+  'API_SPEC.md',
+  'DIAGRAMS.md',
+  'MIGRATION_GUIDE.md'
+]);
+
 /**
- * Generates an edit preview for README.md or ARCHITECTURE.md (never writes directly to disk, POST /docs/generate).
+ * Generates an edit preview for documentation targets (never writes directly to disk, POST /docs/generate).
  */
 export async function generateDocsPreview(target = 'README.md') {
   const cleanTarget = String(target || '').trim();
-  if (cleanTarget !== 'README.md' && cleanTarget !== 'ARCHITECTURE.md') {
+  if (!ALLOWED_DOC_TARGETS.has(cleanTarget)) {
     return {
       success: false,
       message: 'Invalid documentation target',
-      error: { code: 'INVALID_DOC_TARGET', detail: "target must be 'README.md' or 'ARCHITECTURE.md'." }
+      error: {
+        code: 'INVALID_DOC_TARGET',
+        detail: 'target must be README.md, ARCHITECTURE.md, API_SPEC.md, DIAGRAMS.md, or MIGRATION_GUIDE.md.'
+      }
     };
   }
 
@@ -817,10 +828,365 @@ export async function generateChatTitle(firstPrompt) {
   if (words.length >= 3) {
     title = words.slice(0, 4).map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
   } else {
-    title = clean.split(/\s+/).slice(0, 4).map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+    title = clean.split(/\s+/).filter(Boolean).slice(0, 4).map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
   }
   
-  return title || 'New chat';
+  return title.trim() || 'New chat';
 }
+
+/* ==========================================================================
+   V2 & V3 Advanced and Enterprise Loopback Service Helpers
+   ========================================================================== */
+
+async function callLoopbackJson(path, { method = 'GET', body, fallbackMessage = 'Engine request failed' } = {}) {
+  try {
+    const baseUrl = await getEngineBaseUrl();
+    const init = { method };
+    if (body !== undefined) {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(`${baseUrl}${path}`, init);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || fallbackMessage,
+        error: {
+          code: data?.error?.code || `HTTP_${res.status}`,
+          detail: data?.error?.detail || fallbackMessage
+        }
+      };
+    }
+    return data;
+  } catch (err) {
+    return normalizeApiResponseError(err, fallbackMessage);
+  }
+}
+
+export async function updateEngineConfig({ provider, modelName, apiBase, apiKey } = {}) {
+  const payload = {};
+  if (provider) payload.provider = String(provider).trim();
+  if (modelName) payload.modelName = String(modelName).trim();
+  if (apiBase) payload.apiBase = String(apiBase).trim();
+  if (apiKey) payload.apiKey = String(apiKey).trim();
+  return callLoopbackJson('/config', {
+    method: 'POST',
+    body: payload,
+    fallbackMessage: 'Failed to update engine configuration'
+  });
+}
+
+export async function getProviders() {
+  return callLoopbackJson('/providers', { fallbackMessage: 'Failed to fetch LLM providers' });
+}
+
+export async function getAgents() {
+  return callLoopbackJson('/agents', { fallbackMessage: 'Failed to fetch multi-agent topology' });
+}
+
+export async function getSkills() {
+  return callLoopbackJson('/skills', { fallbackMessage: 'Failed to fetch workspace skills' });
+}
+
+export async function getPlugins() {
+  return callLoopbackJson('/plugins', { fallbackMessage: 'Failed to fetch plugins' });
+}
+
+export async function registerPlugin(manifest) {
+  if (!manifest || typeof manifest !== 'object') {
+    return {
+      success: false,
+      message: 'Plugin manifest object is required',
+      error: { code: 'INVALID_PLUGIN_MANIFEST', detail: 'Provide a valid JSON plugin manifest.' }
+    };
+  }
+  return callLoopbackJson('/plugins/register', {
+    method: 'POST',
+    body: { manifest },
+    fallbackMessage: 'Failed to register plugin'
+  });
+}
+
+export async function deletePlugin(pluginId) {
+  const cleanId = String(pluginId || '').trim();
+  if (!cleanId) {
+    return {
+      success: false,
+      message: 'Plugin ID is required',
+      error: { code: 'INVALID_PLUGIN_ID', detail: 'A non-empty plugin ID is required.' }
+    };
+  }
+  return callLoopbackJson(`/plugins/${encodeURIComponent(cleanId)}`, {
+    method: 'DELETE',
+    fallbackMessage: 'Failed to delete plugin'
+  });
+}
+
+export async function runSecurityScan({ subpath = null, maxFindings = 200 } = {}) {
+  const body = { maxFindings };
+  if (subpath && String(subpath).trim()) body.subpath = String(subpath).trim();
+  return callLoopbackJson('/security/scan', {
+    method: 'POST',
+    body,
+    fallbackMessage: 'Security scan failed'
+  });
+}
+
+export async function generateTestPreview(targetFile) {
+  const clean = String(targetFile || '').trim();
+  if (!clean) {
+    return {
+      success: false,
+      message: 'Target source file is required',
+      error: { code: 'MISSING_FILE_PATH', detail: 'Specify an in-workspace source file to generate tests.' }
+    };
+  }
+  return callLoopbackJson('/testing/generate', {
+    method: 'POST',
+    body: { targetFile: clean },
+    fallbackMessage: 'Automated test preview generation failed'
+  });
+}
+
+export async function runWorkspaceTests({ runner = 'unittest', target = null, approved = false } = {}) {
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to run workspace tests',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after explicit user confirmation.' }
+    };
+  }
+  const body = { runner: String(runner || 'unittest').trim(), approved: true };
+  if (target && String(target).trim()) body.target = String(target).trim();
+  return callLoopbackJson('/testing/run', {
+    method: 'POST',
+    body,
+    fallbackMessage: 'Workspace test run failed'
+  });
+}
+
+export async function previewRefactor({
+  operation,
+  oldName,
+  newName,
+  sourceFile,
+  targetFile,
+  symbolName
+} = {}) {
+  if (!operation || !String(operation).trim()) {
+    return {
+      success: false,
+      message: 'Refactor operation is required',
+      error: { code: 'REFACTOR_REJECTED', detail: 'Specify rename_symbol, extract_module, or dead_code_scan.' }
+    };
+  }
+  return callLoopbackJson('/refactor/preview', {
+    method: 'POST',
+    body: {
+      operation: String(operation).trim(),
+      oldName: oldName || undefined,
+      newName: newName || undefined,
+      sourceFile: sourceFile || undefined,
+      targetFile: targetFile || undefined,
+      symbolName: symbolName || undefined
+    },
+    fallbackMessage: 'Multi-file refactor preview failed'
+  });
+}
+
+export async function generateProjectScaffold({
+  template = 'python-fastapi',
+  projectName = '',
+  description = ''
+} = {}) {
+  return callLoopbackJson('/project/generate', {
+    method: 'POST',
+    body: {
+      template: String(template || 'python-fastapi').trim(),
+      projectName: projectName ? String(projectName).trim() : undefined,
+      description: description ? String(description).trim() : undefined
+    },
+    fallbackMessage: 'Project scaffold preview failed'
+  });
+}
+
+export async function exportTeamMemory(signingSecret = '') {
+  const qs = signingSecret && String(signingSecret).trim()
+    ? `?${new URLSearchParams({ signingSecret: String(signingSecret).trim() }).toString()}`
+    : '';
+  return callLoopbackJson(`/memory/sync/export${qs}`, {
+    fallbackMessage: 'Failed to export shared team memory bundle'
+  });
+}
+
+export async function importTeamMemory({
+  bundle,
+  strategy = 'last_write_wins',
+  signingSecret = '',
+  approved = false
+} = {}) {
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to import shared team memory',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after confirmation.' }
+    };
+  }
+  return callLoopbackJson('/memory/sync/import', {
+    method: 'POST',
+    body: {
+      bundle,
+      strategy,
+      signingSecret: signingSecret ? String(signingSecret).trim() : undefined,
+      approved: true
+    },
+    fallbackMessage: 'Failed to import team memory bundle'
+  });
+}
+
+export async function getGovernancePolicy() {
+  return callLoopbackJson('/governance/policy', { fallbackMessage: 'Failed to retrieve governance policy' });
+}
+
+export async function updateGovernancePolicy(policy = {}) {
+  return callLoopbackJson('/governance/policy', {
+    method: 'POST',
+    body: policy,
+    fallbackMessage: 'Failed to update governance policy'
+  });
+}
+
+export async function getGovernanceAudit(limit = 50) {
+  const safeLimit = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(Math.trunc(Number(limit)), 500)) : 50;
+  return callLoopbackJson(`/governance/audit?limit=${safeLimit}`, {
+    fallbackMessage: 'Failed to retrieve governance audit log'
+  });
+}
+
+export async function verifySsoToken({
+  token,
+  secret = '',
+  expectedIssuer = '',
+  expectedAudience = '',
+  activateSeat = true
+} = {}) {
+  return callLoopbackJson('/governance/sso/verify', {
+    method: 'POST',
+    body: {
+      token: String(token || '').trim(),
+      secret: secret ? String(secret).trim() : undefined,
+      expectedIssuer: expectedIssuer ? String(expectedIssuer).trim() : undefined,
+      expectedAudience: expectedAudience ? String(expectedAudience).trim() : undefined,
+      activateSeat: Boolean(activateSeat)
+    },
+    fallbackMessage: 'SSO verification failed'
+  });
+}
+
+export async function getIdeCompanions() {
+  return callLoopbackJson('/ide/companions', { fallbackMessage: 'Failed to retrieve IDE companions' });
+}
+
+export async function queryIdeContext({ filePath, symbolName, line } = {}) {
+  return callLoopbackJson('/ide/context', {
+    method: 'POST',
+    body: { filePath, symbolName: symbolName || undefined, line: line || undefined },
+    fallbackMessage: 'Failed to query IDE context'
+  });
+}
+
+export async function generateCicdWorkflowPreview() {
+  return callLoopbackJson('/cicd/workflow/preview', {
+    method: 'POST',
+    fallbackMessage: 'Failed to generate CI/CD workflow preview'
+  });
+}
+
+export async function buildIntegrationPayload({
+  provider = 'github',
+  title = 'Intellego Report',
+  summary = '',
+  projectKey = 'INT',
+  severity = 'medium',
+  includeSecurityFindings = false
+} = {}) {
+  return callLoopbackJson('/integrations/payload', {
+    method: 'POST',
+    body: { provider, title, summary, projectKey, severity, includeSecurityFindings },
+    fallbackMessage: 'Failed to build integration payload'
+  });
+}
+
+export async function dispatchIntegrationWebhook({
+  provider,
+  webhookUrl,
+  title,
+  summary,
+  projectKey = 'INT',
+  severity = 'medium',
+  authToken = '',
+  approved = false
+} = {}) {
+  if (approved !== true) {
+    return {
+      success: false,
+      message: 'Explicit user approval is required to dispatch integration webhook',
+      error: { code: 'APPROVAL_REQUIRED', detail: 'Pass approved=true after confirmation.' }
+    };
+  }
+  return callLoopbackJson('/integrations/dispatch', {
+    method: 'POST',
+    body: {
+      provider,
+      webhookUrl,
+      title,
+      summary,
+      projectKey,
+      severity,
+      authToken: authToken || undefined,
+      approved: true
+    },
+    fallbackMessage: 'Failed to dispatch integration webhook'
+  });
+}
+
+export async function getAnalyticsDashboard() {
+  return callLoopbackJson('/analytics/dashboard', {
+    fallbackMessage: 'Failed to compute repository analytics dashboard'
+  });
+}
+
+export async function getCollabState(targetPath = '') {
+  const qs = targetPath && String(targetPath).trim()
+    ? `?${new URLSearchParams({ targetPath: String(targetPath).trim() }).toString()}`
+    : '';
+  return callLoopbackJson(`/collab/state${qs}`, {
+    fallbackMessage: 'Failed to retrieve collaboration state'
+  });
+}
+
+export async function createCollabAnnotation({ author, targetPath, content, line, previewId } = {}) {
+  return callLoopbackJson('/collab/annotations', {
+    method: 'POST',
+    body: {
+      author: author || 'Engineer',
+      targetPath,
+      content,
+      line: line ? Number(line) : undefined,
+      previewId: previewId || undefined
+    },
+    fallbackMessage: 'Failed to create collaboration annotation'
+  });
+}
+
+export async function resolveCollabAnnotation(annotationId, resolved = true) {
+  return callLoopbackJson('/collab/annotations/resolve', {
+    method: 'POST',
+    body: { annotationId, resolved: Boolean(resolved) },
+    fallbackMessage: 'Failed to resolve collaboration annotation'
+  });
+}
+
 
 
